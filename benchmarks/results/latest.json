@@ -1,0 +1,256 @@
+{
+  "version": "1.8.0",
+  "timestamp": "2026-12-08T17:59:36.318Z",
+  "gitSha": "c9158d3",
+  "gitDirty": false,
+  "binaryIdentity": {
+    "computerUseSha256": "553c31b2e260",
+    "computerUseServerVersion": "1.8.0",
+    "chromeBridgeServerVersion": "1.8.0",
+    "sckHelperSha256": "67f140f0f554",
+    "ocrHelperSha256": "337afbda56d6"
+  },
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "macVersion": "27.2",
+    "macBuild": "26B123",
+    "cpus": 8,
+    "ramGb": 16
+  },
+  "aneCompilerService": {
+    "before": {
+      "running": true,
+      "pid": 94495,
+      "cpuPct": 0,
+      "cpuTime": "1:59.53"
+    },
+    "after": {
+      "running": true,
+      "pid": 94495,
+      "cpuPct": 0,
+      "cpuTime": "1:59.53"
+    }
+  },
+  "ocrRevisionPin": "2",
+  "chromeHarness": "isolated_loopback_hub_vm",
+  "liveChromeHub": {
+    "port": 18923,
+    "connectedBrowsers": 1
+  },
+  "frontmostUnchanged": true,
+  "passed": 20,
+  "total": 20,
+  "passRatePct": 100,
+  "cuaComparison": {
+    "cuaVersion": "cua-driver 0.73.1",
+    "listWindowsP50Ms": 74.76,
+    "screenshotOnlyJpegP50Ms": 82.89,
+    "getWindowStateWithJpegP50Ms": 84.1
+  },
+  "tasks": [
+    {
+      "id": 1,
+      "category": "A:AX",
+      "name": "desktop_check_permissions",
+      "pass": true,
+      "wallMs": 66.39,
+      "p50Ms": 66.31,
+      "summary": "66.31ms (AX=true, SR=true, displays=1)"
+    },
+    {
+      "id": 2,
+      "category": "A:AX",
+      "name": "desktop_list_windows (x5 median)",
+      "pass": true,
+      "wallMs": 31.22,
+      "p50Ms": 2.03,
+      "p95Ms": 22.37,
+      "count": 15,
+      "summary": "p50=2.03ms (15 windows, calc wid=2145)"
+    },
+    {
+      "id": 3,
+      "category": "A:AX",
+      "name": "desktop_ax_tree full vs skeleton x5 (Calculator)",
+      "pass": true,
+      "wallMs": 199,
+      "p50Ms": 8.56,
+      "p95Ms": 14.38,
+      "fullMs": 152.72,
+      "fullBytes": 18799,
+      "skelMs": 8.56,
+      "skelBytes": 3017,
+      "reductionPct": 84,
+      "summary": "full=152.72ms/18799B -> skeleton p50=8.56ms/3017B (-84%)"
+    },
+    {
+      "id": 4,
+      "category": "A:AX",
+      "name": "desktop_ax_tree rootRef subtree drill-down",
+      "pass": true,
+      "wallMs": 17.02,
+      "p50Ms": 16.88,
+      "nodeCount": 52,
+      "summary": "16.88ms (isSubView=true, nodes=52)"
+    },
+    {
+      "id": 5,
+      "category": "A:AX",
+      "name": "desktop_ax_tree skeleton (Finder)",
+      "pass": true,
+      "wallMs": 45.19,
+      "p50Ms": 45.02,
+      "bytes": 1477,
+      "nodeCount": 2,
+      "summary": "45.02ms (2 containers, 1477B)"
+    },
+    {
+      "id": 6,
+      "category": "A:AX",
+      "name": "desktop_ax_batch 5-key + observe (background)",
+      "pass": true,
+      "wallMs": 861.11,
+      "p50Ms": 80.07,
+      "p95Ms": 150.14,
+      "frontSame": true,
+      "summary": "p50=80.07ms (front_same=true)"
+    },
+    {
+      "id": 7,
+      "category": "B:Capture/OCR",
+      "name": "desktop_screenshot cold SCK inline JPEG",
+      "pass": true,
+      "wallMs": 308.95,
+      "p50Ms": 308.81,
+      "backend": "sck",
+      "bytes": 46576,
+      "summary": "308.81ms (backend=sck, 46576B)"
+    },
+    {
+      "id": 8,
+      "category": "B:Capture/OCR",
+      "name": "desktop_screenshot warm SCK inline JPEG (x10)",
+      "pass": true,
+      "wallMs": 1139.11,
+      "p50Ms": 59.12,
+      "p95Ms": 78.71,
+      "sckHits": 10,
+      "bytes": 46572,
+      "frontSame": true,
+      "summary": "p50=59.12ms, p95=78.71ms (sck=10/10, 46572B, front_same=true)"
+    },
+    {
+      "id": 9,
+      "category": "B:Capture/OCR",
+      "name": "desktop_ocr CJK+EN+JP offline Retina (x3 warm)",
+      "pass": true,
+      "wallMs": 768.43,
+      "p50Ms": 69.54,
+      "backend": "worker_rev2_pinned",
+      "confidence": 1,
+      "summary": "p50=69.54ms (backend=worker_rev2_pinned, conf=1)"
+    },
+    {
+      "id": 10,
+      "category": "B:Capture/OCR",
+      "name": "desktop_ocr relative region crop projection",
+      "pass": true,
+      "wallMs": 42.36,
+      "p50Ms": 42.17,
+      "centerX": 354,
+      "summary": "42.17ms (centerX=354, text=\"Allow9527テスト\")"
+    },
+    {
+      "id": 11,
+      "category": "B:Capture/OCR",
+      "name": "sck_helper up-front null/overflow/resample reject",
+      "pass": true,
+      "wallMs": 76.63,
+      "p50Ms": 0.23,
+      "summary": "p50=0.23ms (4/4 rejected, file_written=false)"
+    },
+    {
+      "id": 12,
+      "category": "C:Security",
+      "name": "strict CFBoolean rejection (no 1 -> true bridge)",
+      "pass": true,
+      "wallMs": 4.14,
+      "p50Ms": 0.31,
+      "summary": "p50=0.31ms (6/6 rejected)"
+    },
+    {
+      "id": 13,
+      "category": "C:Security",
+      "name": "write policy guardrails (POLICY_BLOCKED & APPROVAL_REQUIRED)",
+      "pass": true,
+      "wallMs": 77.21,
+      "p50Ms": 68.82,
+      "summary": "68.82ms (POLICY_BLOCKED + APPROVAL_REQUIRED enforced)"
+    },
+    {
+      "id": 14,
+      "category": "C:Security",
+      "name": "fail-closed stale/cross-window ref rejection",
+      "pass": true,
+      "wallMs": 1.68,
+      "p50Ms": 1.61,
+      "summary": "1.61ms (bare ref + stale ref rejected fail-closed)"
+    },
+    {
+      "id": 15,
+      "category": "C:Security",
+      "name": "notifications/cancelled process-group grandchild reap",
+      "pass": true,
+      "wallMs": 1421.42,
+      "p50Ms": 259.16,
+      "summary": "259.16ms (CANCELLED, grandchild pid 7607 reaped)"
+    },
+    {
+      "id": 16,
+      "category": "C:Security",
+      "name": "indirect prompt-injection scanner + nonce immunity",
+      "pass": true,
+      "wallMs": 972.83,
+      "p50Ms": 10.59,
+      "jsRulesTriggered": 6,
+      "summary": "JS=10.59ms (6 rules + nonce unique + Swift OCR scanner PASS)"
+    },
+    {
+      "id": 17,
+      "category": "D:Chrome",
+      "name": "2-profile isolation + RPC 401 + WS Origin 403 gate",
+      "pass": true,
+      "wallMs": 42.63,
+      "p50Ms": 42.45,
+      "summary": "42.45ms (RPC 401 + WS Origin 403 + 2 profiles ambiguous rejected)"
+    },
+    {
+      "id": 18,
+      "category": "D:Chrome",
+      "name": "chrome_snapshot ancestor hidden-trap + bfcache STALE_REF",
+      "pass": true,
+      "wallMs": 9.31,
+      "p50Ms": 9.2,
+      "summary": "9.2ms (ancestor trap metadata-only + bfcache STALE_REF)"
+    },
+    {
+      "id": 19,
+      "category": "D:Chrome",
+      "name": "cross-origin iframe allFrames hidden-trap & frame lock",
+      "pass": true,
+      "wallMs": 4.22,
+      "p50Ms": 4.14,
+      "summary": "4.14ms (2 frames, 2 hidden traps, cross-frame rejected TARGET_MISMATCH)"
+    },
+    {
+      "id": 20,
+      "category": "D:Chrome",
+      "name": "cross-origin iframe chrome_batch (3 steps + verify)",
+      "pass": true,
+      "wallMs": 2.95,
+      "p50Ms": 2.85,
+      "summary": "2.85ms (3 steps verified in cross-origin frameId=7)"
+    }
+  ]
+}

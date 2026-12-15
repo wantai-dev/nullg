@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>NullG — Chrome Bridge</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+    body { margin: 0; padding: 14px; width: 292px; font-size: 13px; background: #0f172a; color: #f8fafc; }
+    @media (prefers-color-scheme: light) {
+      body { background: #ffffff; color: #0f172a; }
+      .card { background: #f8fafc; border-color: #e2e8f0; }
+      .muted { color: #64748b; }
+      button.sec { background: #f1f5f9; color: #0f172a; border-color: #cbd5e1; }
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .title { font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
+    .pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+    .pill.on { background: #065f46; color: #d1fae5; }
+    .pill.paused { background: #92400e; color: #fef3c7; }
+    .pill.off { background: #334155; color: #cbd5e1; }
+    .card { border: 1px solid #1e293b; background: #1e293b; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+    .row { display: flex; justify-content: space-between; margin: 4px 0; font-size: 12px; }
+    .muted { color: #94a3b8; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+    button { cursor: pointer; border-radius: 8px; border: 1px solid transparent; padding: 7px 10px; font-size: 12px; font-weight: 600; }
+    button.danger { width: 100%; background: #dc2626; color: #ffffff; }
+    button.danger:hover { background: #b91c1c; }
+    button.pri { background: #2563eb; color: #ffffff; }
+    button.sec { background: #334155; color: #f8fafc; border-color: #475569; }
+    .foot { font-size: 11px; line-height: 1.4; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <span class="title">NullG</span>
+    <span id="status-pill" class="pill off">OFF</span>
+  </div>
+  <div class="card">
+    <div class="row"><span class="muted">Transport</span><span id="transport">—</span></div>
+    <div class="row"><span class="muted">Build</span><span id="build-mode">—</span></div>
+    <div class="row"><span class="muted">Active Debuggers</span><span id="attached-count">0</span></div>
+    <div class="row"><span class="muted">Active Commands</span><span id="active-cmds">0</span></div>
+  </div>
+  <div class="actions">
+    <button id="btn-pause" class="sec" type="button">Pause Agent</button>
+    <button id="btn-reconnect" class="pri" type="button">Reconnect</button>
+  </div>
+  <button id="btn-stop" class="danger" type="button">Stop &amp; Detach All</button>
+  <div id="msg" class="foot muted">100% local bridge (127.0.0.1 / Native Messaging). Zero cloud telemetry.</div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,832 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import ImageIO
+
+func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) throws -> Any {
+    try throwIfCancelled(reqKey)
+    switch name {
+    case "desktop_check_permissions":
+        let promptAX = try parseOptionalBool(args, key: "promptAccessibility", defaultValue: false)
+        let promptSR = try parseOptionalBool(args, key: "promptScreenRecording", defaultValue: false)
+
+        let axTrusted: Bool
+        if promptAX {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            axTrusted = AXIsProcessTrustedWithOptions(opts)
+        } else {
+            axTrusted = AXIsProcessTrusted()
+        }
+
+        let srGranted = promptSR ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess()
+        let displays = getDisplays().map { d -> [String: Any] in
+            [
+                "displayId": d.displayId,
+                "isMain": d.isMain,
+                "origin": ["x": d.originX, "y": d.originY],
+                "sizePoints": ["width": d.widthPoints, "height": d.heightPoints],
+                "pixelSize": ["width": d.pixelWidth, "height": d.pixelHeight],
+                "scaleFactor": d.scaleFactor,
+            ]
+        }
+        let locked = isScreenLocked()
+        let guidance: String
+        if !axTrusted || !srGranted {
+            guidance = "Grant missing permissions to Antigravity in macOS System Settings -> Privacy & Security -> Accessibility / Screen & System Audio Recording."
+        } else if locked {
+            guidance = "macOS screen is currently locked (CGSSessionScreenIsLocked=1). Ask the user to unlock the screen before running interactive Computer Use tools."
+        } else {
+            guidance = "All Computer Use permissions are active."
+        }
+        return [
+            "accessibilityGranted": axTrusted,
+            "screenRecordingGranted": srGranted,
+            "screenLocked": locked,
+            "displays": displays,
+            "guidance": guidance,
+        ]
+
+    case "desktop_list_windows":
+        let filter = args["app"] as? String
+        let includeOffscreen = try parseOptionalBool(args, key: "includeOffscreen", defaultValue: false)
+        let wins = listOnScreenWindows(appFilter: filter, includeOffscreen: includeOffscreen)
+        var out: [String: Any] = [
+            "count": wins.count,
+            "screenLocked": isScreenLocked(),
+            "windows": wins,
+            "contentSecurity": buildContentSecurity(sourceKind: "desktop_list_windows", sourceOrigin: "window_server", payload: wins),
+        ]
+        if includeOffscreen { out["includeOffscreen"] = true }
+        return out
+
+    case "desktop_focus_app":
+        let locked = isScreenLocked()
+        let appName = args["app"] as? String
+        let pidVal = try parseOptionalPid(args)
+        let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
+            throw NSError(domain: "agy.computer-use", code: 40, userInfo: [NSLocalizedDescriptionKey: "Running application not found for '\(appName ?? String(pidVal ?? 0))'."])
+        }
+        try enforceWritePolicy(
+            bundleId: targetApp.bundleIdentifier,
+            appName: targetApp.localizedName,
+            targetLabel: "focus_app",
+            confirmSensitive: confirmSensitive,
+            kind: .click
+        )
+        var activated = targetApp.activate(options: [.activateAllWindows])
+        if !activated && !locked, let bundleURL = targetApp.bundleURL {
+            let openProc = Process()
+            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            openProc.arguments = ["-a", bundleURL.path]
+            try? openProc.run()
+            openProc.waitUntilExit()
+            usleep(120_000)
+            activated = targetApp.isActive || (openProc.terminationStatus == 0)
+        }
+        var raisedWindowTitle: String? = nil
+        if let wantTitle = args["windowTitle"] as? String, !wantTitle.isEmpty, AXIsProcessTrusted(), !locked {
+            let appElem = AXUIElementCreateApplication(targetApp.processIdentifier)
+            if let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) {
+                for w in wins {
+                    let t: String = axAttr(w, kAXTitleAttribute as String) ?? ""
+                    if t.lowercased().contains(wantTitle.lowercased()) {
+                        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                        raisedWindowTitle = t
+                        break
+                    }
+                }
+            }
+        }
+        return [
+            "activated": activated,
+            "screenLocked": locked,
+            "appName": targetApp.localizedName ?? "",
+            "pid": targetApp.processIdentifier,
+            "raisedWindowTitle": raisedWindowTitle as Any,
+        ]
+
+    case "desktop_screenshot":
+        if let rawFrames = args["exportGifFrames"] {
+            guard !(rawFrames is NSNull), let framePaths = rawFrames as? [String] else {
+                throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                    NSLocalizedDescriptionKey: "INVALID_PARAM: exportGifFrames must be an array of 2..30 absolute image paths."
+                ])
+            }
+            let gifDelayMs = (args["gifDelayMs"] as? NSNumber)?.intValue ?? 500
+            let gifMaxW = (args["gifMaxWidth"] as? NSNumber)?.intValue ?? 800
+            let gifRes = try exportAnimatedGIF(
+                framePaths: framePaths,
+                outputPath: args["outputPath"] as? String,
+                delayMs: gifDelayMs,
+                maxWidth: gifMaxW
+            )
+            return [
+                "ok": true,
+                "mode": "gif_export",
+                "filePath": gifRes.filePath,
+                "byteLength": gifRes.byteLength,
+                "mimeType": "image/gif",
+                "frameCount": gifRes.frameCount,
+                "width": gifRes.width,
+                "height": gifRes.height,
+                "delayMs": gifRes.delayMs,
+            ]
+        }
+        let wid = try parseOptionalWindowId(args)
+        if let w = wid, let info = findWindowBoundsAndPid(windowId: w), info.pid > 0,
+           let owner = NSRunningApplication(processIdentifier: info.pid) {
+            try enforceReadPolicy(bundleId: owner.bundleIdentifier, appName: owner.localizedName)
+        }
+        var region: CGRect? = nil
+        let hasAnyRegKey = ["x", "y", "width", "height"].contains { args[$0] != nil }
+        if hasAnyRegKey {
+            guard let x = jsonFiniteDouble(args["x"]),
+                  let y = jsonFiniteDouble(args["y"]),
+                  let w = jsonFiniteDouble(args["width"]),
+                  let h = jsonFiniteDouble(args["height"]),
+                  w > 0, h > 0,
+                  (x + w).isFinite, (y + h).isFinite,
+                  let _ = Int(exactly: x.rounded(.down)),
+                  let _ = Int(exactly: y.rounded(.down)),
+                  let iw = Int(exactly: (x + w).rounded(.up) - x.rounded(.down)),
+                  let ih = Int(exactly: (y + h).rounded(.up) - y.rounded(.down)),
+                  iw > 0, ih > 0 else {
+                throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                    NSLocalizedDescriptionKey: "INVALID_REGION: desktop_screenshot region requires finite in-range x, y, width > 0, height > 0."
+                ])
+            }
+            region = CGRect(x: x, y: y, width: w, height: h)
+        }
+        var zoomBox: (x1: Double, y1: Double, x2: Double, y2: Double)? = nil
+        if let rawZoom = args["zoom"] {
+            guard !(rawZoom is NSNull),
+                  let zObj = rawZoom as? [String: Any],
+                  let x1 = jsonFiniteDouble(zObj["x1"]),
+                  let y1 = jsonFiniteDouble(zObj["y1"]),
+                  let x2 = jsonFiniteDouble(zObj["x2"]),
+                  let y2 = jsonFiniteDouble(zObj["y2"]),
+                  x2 > x1, y2 > y1 else {
+                throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                    NSLocalizedDescriptionKey: "INVALID_ZOOM: zoom must provide finite {x1, y1, x2, y2} with x2 > x1 and y2 > y1."
+                ])
+            }
+            zoomBox = (x1, y1, x2, y2)
+        }
+        let zoomMaxWidth = (args["zoomMaxWidth"] as? NSNumber)?.intValue ?? 500
+        let zoomPadding = jsonFiniteDouble(args["zoomPadding"]) ?? 0.20
+        let drawGrid = try parseOptionalBool(args, key: "grid", defaultValue: false)
+        let gridStep = (args["gridStep"] as? NSNumber)?.intValue
+        let format = (args["format"] as? String) ?? "jpeg"
+        let normalizedFmt = format == "png" ? "png" : "jpeg"
+        let outPath = args["outputPath"] as? String
+        let inline = try parseOptionalBool(args, key: "inline", defaultValue: true)
+
+        // When zooming, capture at native Retina scale first so cropped details remain crisp.
+        let needNative = (zoomBox != nil)
+        let cap = try captureScreenOrWindow(
+            windowId: wid,
+            region: region,
+            outputPath: (zoomBox == nil && !drawGrid) ? outPath : nil,
+            format: needNative ? "png" : normalizedFmt,
+            resampleToLogical: !needNative,
+            includeEncodedData: inline && zoomBox == nil && !drawGrid,
+            reqKey: reqKey
+        )
+
+        var finalPath = cap.savedPath
+        var finalData = cap.encodedData
+        var finalMime = cap.mimeType
+        var finalBytes = cap.byteLength
+        var finalOriginX = cap.originX
+        var finalOriginY = cap.originY
+        var finalLogicalW = cap.logicalWidthExact
+        var finalLogicalH = cap.logicalHeightExact
+        var outPxW = cap.logicalWidth
+        var outPxH = cap.logicalHeight
+        var zoomMeta: [String: Any]? = nil
+        var gridMeta: [String: Any]? = nil
+
+        if zoomBox != nil || drawGrid {
+            var workingCG: CGImage
+            if let zb = zoomBox {
+                let zr = try cropZoomImage(
+                    sourcePath: cap.savedPath,
+                    baseOriginX: cap.originX,
+                    baseOriginY: cap.originY,
+                    baseLogicalW: cap.logicalWidthExact,
+                    baseLogicalH: cap.logicalHeightExact,
+                    x1: zb.x1, y1: zb.y1, x2: zb.x2, y2: zb.y2,
+                    paddingRatio: zoomPadding,
+                    maxWidthPx: zoomMaxWidth
+                )
+                workingCG = zr.cgImage
+                finalOriginX = zr.originX
+                finalOriginY = zr.originY
+                finalLogicalW = zr.cropLogicalW
+                finalLogicalH = zr.cropLogicalH
+                outPxW = zr.outputPixelW
+                outPxH = zr.outputPixelH
+                zoomMeta = [
+                    "paddedLocalRect": [
+                        "x": Int(zr.paddedLocalRect.origin.x.rounded()),
+                        "y": Int(zr.paddedLocalRect.origin.y.rounded()),
+                        "width": Int(zr.paddedLocalRect.width.rounded()),
+                        "height": Int(zr.paddedLocalRect.height.rounded()),
+                    ],
+                    "outputPixels": ["width": zr.outputPixelW, "height": zr.outputPixelH],
+                    "scaleToLogical": [
+                        "x": (zr.scaleToLogicalX * 10000).rounded() / 10000,
+                        "y": (zr.scaleToLogicalY * 10000).rounded() / 10000,
+                    ],
+                ]
+            } else {
+                guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: cap.savedPath) as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                    throw NSError(domain: "agy.computer-use", code: 41, userInfo: [NSLocalizedDescriptionKey: "Cannot decode captured image for post-processing."])
+                }
+                workingCG = cg
+                outPxW = cg.width
+                outPxH = cg.height
+            }
+
+            if drawGrid {
+                let gr = overlayCoordinateGrid(
+                    on: workingCG,
+                    logicalW: finalLogicalW,
+                    logicalH: finalLogicalH,
+                    labelOffsetX: zoomBox != nil ? (finalOriginX - cap.originX) : 0,
+                    labelOffsetY: zoomBox != nil ? (finalOriginY - cap.originY) : 0,
+                    requestedStep: gridStep
+                )
+                workingCG = gr.image
+                gridMeta = ["enabled": true, "stepPoints": gr.stepPoints]
+            }
+
+            let encoded = try encodeCGImageData(workingCG, format: normalizedFmt)
+            let ext = normalizedFmt == "png" ? "png" : "jpg"
+            let destURL: URL
+            if let custom = outPath, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                destURL = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+                try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            } else {
+                let tag = zoomBox != nil ? "zoom" : "grid"
+                destURL = screenshotDir.appendingPathComponent("desktop-\(tag)-\(UUID().uuidString.prefix(8)).\(ext)")
+            }
+            try encoded.write(to: destURL, options: [.atomic])
+            if cap.savedPath != destURL.path {
+                try? FileManager.default.removeItem(atPath: cap.savedPath)
+            }
+            finalPath = destURL.path
+            finalData = inline ? encoded : nil
+            finalMime = normalizedFmt == "png" ? "image/png" : "image/jpeg"
+            finalBytes = encoded.count
+            pruneScreenshots(maxKeep: 3)
+        }
+
+        let coordNote: String
+        if zoomBox != nil {
+            coordNote = "Zoom crop: click at x = screenOriginOffset.x + imageX * zoom.scaleToLogical.x, y = screenOriginOffset.y + imageY * zoom.scaleToLogical.y."
+        } else {
+            coordNote = "1:1 logical point scale: click at x = screenOriginOffset.x + imageX, y = screenOriginOffset.y + imageY."
+        }
+        var meta: [String: Any] = [
+            "filePath": finalPath,
+            "mimeType": finalMime,
+            "byteLength": finalBytes,
+            "inline": inline,
+            "captureBackend": cap.captureBackend,
+            "screenLocked": isScreenLocked(),
+            "imageSizePoints": ["width": Int(finalLogicalW.rounded()), "height": Int(finalLogicalH.rounded())],
+            "imageSizePixels": ["width": outPxW, "height": outPxH],
+            "screenOriginOffset": ["x": Int(finalOriginX.rounded()), "y": Int(finalOriginY.rounded())],
+            "timingMs": [
+                "capture": cap.captureMs,
+                "encode": cap.encodeMs,
+                "write": cap.writeMs,
+                "total": cap.totalMs,
+            ],
+            "coordinateNote": coordNote,
+        ]
+        if let zm = zoomMeta { meta["zoom"] = zm }
+        if let gm = gridMeta { meta["grid"] = gm }
+        if let reason = cap.captureFallbackReason { meta["captureFallbackReason"] = reason }
+        return ToolCallOutput(payload: meta, imageData: finalData, imageMimeType: inline ? finalMime : nil)
+
+    case "desktop_ocr":
+        let wid = try parseOptionalWindowId(args)
+        if let w = wid, let info = findWindowBoundsAndPid(windowId: w), info.pid > 0,
+           let owner = NSRunningApplication(processIdentifier: info.pid) {
+            try enforceReadPolicy(bundleId: owner.bundleIdentifier, appName: owner.localizedName)
+        }
+        let query = args["query"] as? String
+        let forceRev3 = try parseOptionalBool(args, key: "forceRev3", defaultValue: false)
+        let levelStr = ((args["level"] as? String) ?? "accurate").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard levelStr == "accurate" || levelStr == "fast" else {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: desktop_ocr level must be 'accurate' or 'fast'."
+            ])
+        }
+        var langs: [String]? = nil
+        if let rawLangs = args["languages"], !(rawLangs is NSNull) {
+            guard let arr = rawLangs as? [String] else {
+                throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                    NSLocalizedDescriptionKey: "INVALID_PARAM: desktop_ocr languages must be an array of BCP-47 strings."
+                ])
+            }
+            let clean = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !clean.isEmpty { langs = clean }
+        }
+        // Validate AGY_OCR_REVISION up front BEFORE capturing or rotating any screenshot on disk!
+        _ = try parseValidatedOcrRevisionEnv()
+        var relRegion: CGRect? = nil
+        if let rawReg = args["region"] {
+            guard !(rawReg is NSNull),
+                  let regObj = rawReg as? [String: Any],
+                  let rx = jsonFiniteDouble(regObj["x"]),
+                  let ry = jsonFiniteDouble(regObj["y"]),
+                  let rw = jsonFiniteDouble(regObj["width"]),
+                  let rh = jsonFiniteDouble(regObj["height"]),
+                  rw > 0, rh > 0 else {
+                throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                    NSLocalizedDescriptionKey: "INVALID_REGION: desktop_ocr region must provide finite numeric {x, y, width > 0, height > 0}."
+                ])
+            }
+            relRegion = CGRect(x: rx, y: ry, width: rw, height: rh)
+        }
+        if let imagePath = args["imagePath"] as? String, !imagePath.isEmpty {
+            let url = URL(fileURLWithPath: (imagePath as NSString).expandingTildeInPath)
+            guard let dims = readImagePixelDimensions(url: url) else {
+                throw NSError(domain: "agy.computer-use", code: 41, userInfo: [NSLocalizedDescriptionKey: "Cannot load image at \(imagePath)"])
+            }
+            var ocrPath = url.path
+            var ox = 0.0, oy = 0.0
+            var lw = Double(dims.width), lh = Double(dims.height)
+            var tempCropPath: String? = nil
+            var cropMs = 0.0
+            if let reg = relRegion {
+                let tc0 = CFAbsoluteTimeGetCurrent()
+                let cropped = try cropImageForOCR(sourcePath: url.path, logicalW: Double(dims.width), logicalH: Double(dims.height), relRegion: reg)
+                cropMs = roundMs((CFAbsoluteTimeGetCurrent() - tc0) * 1000.0)
+                ocrPath = cropped.tempPath
+                tempCropPath = cropped.tempPath
+                ox = cropped.cropOriginDx
+                oy = cropped.cropOriginDy
+                lw = cropped.cropLogicalW
+                lh = cropped.cropLogicalH
+            }
+            defer { if let tp = tempCropPath { try? FileManager.default.removeItem(atPath: tp) } }
+            let ocrRes = try performOCR(
+                imagePath: ocrPath, originX: ox, originY: oy, logicalW: lw, logicalH: lh,
+                query: query, forceRev3: forceRev3, level: levelStr, languages: langs, reqKey: reqKey
+            )
+            var timing: [String: Any] = ["ocr": ocrRes.ocrMs]
+            if cropMs > 0 { timing["crop"] = cropMs }
+            var out: [String: Any] = [
+                "source": url.path,
+                "ocrBackend": ocrRes.backend,
+                "level": levelStr,
+                "timingMs": timing,
+                "count": ocrRes.items.count,
+                "items": ocrRes.items,
+            ]
+            if let wp = ocrRes.workerPid { out["workerPid"] = wp }
+            if let reason = ocrRes.fallbackReason { out["fallbackReason"] = reason }
+            if ocrRes.backend.contains("rev2") {
+                out["languagesNote"] = "Vision Revision 2 .accurate supports zh-Hans, zh-Hant, en-US (full ja-JP requires Revision 3)."
+            }
+            out["contentSecurity"] = buildContentSecurity(sourceKind: "desktop_ocr", sourceOrigin: "image:\(url.lastPathComponent)", payload: ocrRes.items)
+            return out
+        }
+        let cap = try captureScreenOrWindow(windowId: wid, region: nil, outputPath: nil, format: "png", resampleToLogical: false, cropRegion: relRegion, reqKey: reqKey)
+        var ocrPath = cap.savedPath
+        var ox = cap.originX, oy = cap.originY
+        var lw = cap.logicalWidthExact, lh = cap.logicalHeightExact
+        var tempCropPath: String? = nil
+        var cropMs = 0.0
+        if let reg = relRegion, !cap.croppedApplied {
+            let tc0 = CFAbsoluteTimeGetCurrent()
+            let cropped = try cropImageForOCR(sourcePath: cap.savedPath, logicalW: cap.logicalWidthExact, logicalH: cap.logicalHeightExact, relRegion: reg)
+            cropMs = roundMs((CFAbsoluteTimeGetCurrent() - tc0) * 1000.0)
+            ocrPath = cropped.tempPath
+            tempCropPath = cropped.tempPath
+            ox = cap.originX + cropped.cropOriginDx
+            oy = cap.originY + cropped.cropOriginDy
+            lw = cropped.cropLogicalW
+            lh = cropped.cropLogicalH
+        }
+        defer { if let tp = tempCropPath { try? FileManager.default.removeItem(atPath: tp) } }
+        let ocrRes = try performOCR(
+            imagePath: ocrPath, originX: ox, originY: oy, logicalW: lw, logicalH: lh,
+            query: query, forceRev3: forceRev3, level: levelStr, languages: langs, reqKey: reqKey
+        )
+        var timing: [String: Any] = [
+            "capture": cap.captureMs,
+            "write": cap.writeMs,
+            "ocr": ocrRes.ocrMs,
+            "total": roundMs(cap.totalMs + cropMs + ocrRes.ocrMs),
+        ]
+        if cap.encodeMs > 0 { timing["encode"] = cap.encodeMs }
+        if cropMs > 0 { timing["crop"] = cropMs }
+        var out: [String: Any] = [
+            "screenshotPath": cap.savedPath,
+            "captureBackend": cap.captureBackend,
+            "ocrBackend": ocrRes.backend,
+            "level": levelStr,
+            "screenLocked": isScreenLocked(),
+            "screenOriginOffset": ["x": Int(cap.originX.rounded()), "y": Int(cap.originY.rounded())],
+            "timingMs": timing,
+            "count": ocrRes.items.count,
+            "items": ocrRes.items,
+        ]
+        if let wp = ocrRes.workerPid { out["workerPid"] = wp }
+        if let cReason = cap.captureFallbackReason { out["captureFallbackReason"] = cReason }
+        if ocrRes.backend.contains("rev2") {
+            out["languagesNote"] = "Vision Revision 2 .accurate supports zh-Hans, zh-Hant, en-US (full ja-JP requires Revision 3)."
+        }
+        if let reason = ocrRes.fallbackReason { out["fallbackReason"] = reason }
+        let ocrSrc = wid.map { "window:\($0)" } ?? "display:main"
+        out["contentSecurity"] = buildContentSecurity(sourceKind: "desktop_ocr", sourceOrigin: ocrSrc, payload: ocrRes.items)
+        return out
+
+    case "desktop_ax_tree":
+        let locked = isScreenLocked()
+        let appName = args["app"] as? String
+        let pidVal = try parseOptionalPid(args)
+        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
+            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
+        }
+        try enforceReadPolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName)
+
+        let wid = try parseOptionalWindowId(args)
+        let rootRef = args["rootRef"] as? String
+        let skeleton = try parseOptionalBool(args, key: "skeleton", defaultValue: false)
+        let format = ((args["format"] as? String) ?? "json").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard format == "json" || format == "compact" else {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: desktop_ax_tree format must be 'json' or 'compact'."
+            ])
+        }
+        let sinceParam = (args["since"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let includeScreenshot = try parseOptionalBool(args, key: "includeScreenshot", defaultValue: false)
+        let maxDepth = (args["maxDepth"] as? NSNumber)?.intValue ?? 7
+        let maxNodes = (args["maxNodes"] as? NSNumber)?.intValue ?? 150
+        let maxVisited = (args["maxVisited"] as? NSNumber)?.intValue ?? 1200
+        let timeoutMs = (args["timeoutMs"] as? NSNumber)?.intValue ?? 1500
+        let interactiveOnly = try parseOptionalBool(args, key: "interactiveOnly", defaultValue: false)
+        let query = args["query"] as? String
+        let titlesFilter = args["titles"] as? [String]
+
+        let scopeSig = makeAXScopeSignature(
+            pid: targetApp.processIdentifier,
+            windowId: wid,
+            rootRef: rootRef,
+            skeleton: skeleton,
+            interactiveOnly: interactiveOnly,
+            query: query,
+            titlesFilter: titlesFilter,
+            maxDepth: maxDepth,
+            maxNodes: maxNodes,
+            maxVisited: maxVisited,
+            format: format
+        )
+        let priorLookup: (baseline: AXDiffBaseline?, reason: String?) = {
+            if let s = sinceParam, !s.isEmpty {
+                return axSnapshotStore.lookupBaseline(since: s, scopeSignature: scopeSig)
+            }
+            return (nil, nil)
+        }()
+
+        let dump = try dumpAXTree(
+            app: targetApp,
+            windowId: wid,
+            rootRef: rootRef,
+            skeleton: skeleton,
+            maxDepth: maxDepth,
+            maxNodes: maxNodes,
+            maxVisited: maxVisited,
+            timeoutMs: timeoutMs,
+            interactiveOnly: interactiveOnly,
+            query: query,
+            titlesFilter: titlesFilter,
+            reqKey: reqKey
+        )
+
+        var fullOut: [String: Any] = [
+            "snapshotId": dump.snapshotId,
+            "isSubView": dump.isSubView,
+            "appName": targetApp.localizedName ?? "",
+            "pid": targetApp.processIdentifier,
+            "screenLocked": locked,
+            "format": format,
+            "nodeCount": dump.nodes.count,
+            "visitedNodes": dump.visitedNodes,
+            "truncated": dump.truncated,
+            "elapsedMs": dump.elapsedMs,
+        ]
+        if format == "compact" {
+            fullOut["tree"] = formatCompactAXTree(dump.nodes)
+        } else {
+            fullOut["nodes"] = dump.nodes
+        }
+        if let psid = dump.parentSnapshotId { fullOut["parentSnapshotId"] = psid }
+        if let w = wid { fullOut["windowId"] = w }
+        if let reason = dump.truncationReason { fullOut["truncationReason"] = reason }
+        if locked && dump.nodes.isEmpty {
+            fullOut["warning"] = "macOS screen is currently locked (CGSSessionScreenIsLocked=1); AXUIElement queries return 0 nodes until unlocked."
+        }
+        // Always scan full dump.nodes so unchanged hidden prompt injections remain reported under incremental diff.
+        fullOut["contentSecurity"] = buildContentSecurity(
+            sourceKind: "desktop_ax_tree",
+            sourceOrigin: targetApp.bundleIdentifier ?? targetApp.localizedName ?? "unknown",
+            payload: dump.nodes
+        )
+
+        let approxBytes = serializedJSONByteLength(dump.nodes) ?? (dump.nodes.count * 256)
+        let baseline = AXDiffBaseline(
+            snapshotId: dump.snapshotId,
+            scopeSignature: scopeSig,
+            records: dump.diffRecords,
+            approxBytes: approxBytes
+        )
+        axSnapshotStore.storeBaseline(baseline)
+
+        var finalPayload: [String: Any]
+        if let s = sinceParam, !s.isEmpty {
+            finalPayload = applyAXSnapshotDiff(
+                sinceParam: s,
+                scopeSignature: scopeSig,
+                newSnapshotId: dump.snapshotId,
+                newRecords: dump.diffRecords,
+                baseBaseline: priorLookup.baseline,
+                baseLookupReason: priorLookup.reason,
+                format: format,
+                fullPayload: fullOut
+            )
+        } else {
+            finalPayload = fullOut
+        }
+
+        if includeScreenshot, let shotWid = wid ?? dump.effectiveWindowId {
+            if let cap = try? captureScreenOrWindow(
+                windowId: shotWid,
+                region: nil,
+                outputPath: nil,
+                format: "jpeg",
+                resampleToLogical: true,
+                includeEncodedData: true,
+                reqKey: reqKey
+            ) {
+                finalPayload["screenshot"] = [
+                    "filePath": cap.savedPath,
+                    "byteLength": cap.byteLength,
+                    "captureBackend": cap.captureBackend,
+                    "imageSizePoints": ["width": cap.logicalWidth, "height": cap.logicalHeight],
+                    "screenOriginOffset": ["x": safeRoundedInt(cap.originX), "y": safeRoundedInt(cap.originY)],
+                    "totalMs": cap.totalMs,
+                ]
+                return ToolCallOutput(payload: finalPayload, imageData: cap.encodedData, imageMimeType: cap.mimeType)
+            }
+        }
+        return finalPayload
+
+    case "desktop_ax_press":
+        let wid = try parseOptionalWindowId(args)
+        let appName = args["app"] as? String
+        let pidVal = try parseOptionalPid(args)
+        let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        let skipFp = try parseOptionalBool(args, key: "skipFingerprintCheck", defaultValue: false)
+        let exactOnly = try parseOptionalBool(args, key: "exact", defaultValue: false)
+        if let ref = args["ref"] as? String, !ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var expectedPid = pidVal
+            if expectedPid == nil, let an = appName, !an.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let resolvedApp = resolveRunningApp(appName: an, pid: nil) else {
+                    throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found for '\(an)'."])
+                }
+                expectedPid = resolvedApp.processIdentifier
+            }
+            var res = try pressAXRef(
+                rawRef: ref,
+                expectedPid: expectedPid,
+                expectedWindowId: wid,
+                confirmSensitive: confirmSensitive,
+                skipFingerprintCheck: skipFp,
+                reqKey: reqKey
+            )
+            res["contentSecurity"] = buildContentSecurity(
+                sourceKind: "desktop_ax_press",
+                sourceOrigin: appName ?? (expectedPid.map { "pid:\($0)" } ?? "ax_ref"),
+                payload: res
+            )
+            return res
+        }
+        let matcher = try parseTitleMatchers(
+            title: args["title"] as? String,
+            titles: args["titles"] as? [String],
+            titleRegex: args["titleRegex"] as? String
+        )
+        guard !matcher.queries.isEmpty || matcher.regex != nil else {
+            throw NSError(domain: "agy.computer-use", code: 49, userInfo: [NSLocalizedDescriptionKey: "Provide either 'ref' (from desktop_ax_tree), 'title', 'titles', or 'titleRegex'."])
+        }
+        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
+            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
+        }
+        let role = args["role"] as? String
+        var res = try pressAXElement(
+            app: targetApp,
+            windowId: wid,
+            roleFilter: role,
+            titleQueries: matcher.queries,
+            titleRegex: matcher.regex,
+            exactOnly: exactOnly,
+            confirmSensitive: confirmSensitive,
+            reqKey: reqKey
+        )
+        res["contentSecurity"] = buildContentSecurity(
+            sourceKind: "desktop_ax_press",
+            sourceOrigin: targetApp.bundleIdentifier ?? targetApp.localizedName ?? "unknown",
+            payload: res
+        )
+        return res
+
+    case "desktop_ax_batch":
+        return try runAXBatch(args: args, reqKey: reqKey)
+
+    case "desktop_invoke_menu":
+        let appName = args["app"] as? String
+        let pidVal = try parseOptionalPid(args)
+        let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        guard let pathSegs = args["path"] as? [String], !pathSegs.isEmpty else {
+            throw NSError(domain: "agy.computer-use", code: 49, userInfo: [NSLocalizedDescriptionKey: "INVALID_PARAM: 'path' must be a non-empty array of menu segment strings."])
+        }
+        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
+            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
+        }
+        var res = try invokeAXMenu(app: targetApp, path: pathSegs, confirmSensitive: confirmSensitive, reqKey: reqKey)
+        res["contentSecurity"] = buildContentSecurity(
+            sourceKind: "desktop_invoke_menu",
+            sourceOrigin: targetApp.bundleIdentifier ?? targetApp.localizedName ?? "unknown",
+            payload: res
+        )
+        return res
+
+    case "desktop_window_control":
+        return try handleWindowControl(args: args, reqKey: reqKey)
+
+    case "desktop_app":
+        return try handleDesktopApp(args: args, reqKey: reqKey)
+
+    case "desktop_mouse":
+        guard let action = args["action"] as? String,
+              let x = jsonFiniteDouble(args["x"]),
+              let y = jsonFiniteDouble(args["y"]),
+              abs(x) <= 1_000_000, abs(y) <= 1_000_000 else {
+            throw NSError(domain: "agy.computer-use", code: 43, userInfo: [NSLocalizedDescriptionKey: "action and finite in-range numeric x, y are required."])
+        }
+        var toX: Double? = nil
+        var toY: Double? = nil
+        if args["toX"] != nil || args["toY"] != nil {
+            guard let tx = jsonFiniteDouble(args["toX"]),
+                  let ty = jsonFiniteDouble(args["toY"]),
+                  abs(tx) <= 1_000_000, abs(ty) <= 1_000_000 else {
+                throw NSError(domain: "agy.computer-use", code: 43, userInfo: [NSLocalizedDescriptionKey: "toX and toY must be finite in-range numbers."])
+            }
+            toX = tx
+            toY = ty
+        }
+        let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        let verifyVisualChange = try parseOptionalBool(args, key: "verifyVisualChange", defaultValue: false)
+        let parsedWid = try parseOptionalWindowId(args)
+        let delivery = try validateDeliveryTarget(
+            deliveryMode: args["deliveryMode"] as? String,
+            pid: try parseOptionalPid(args),
+            windowId: parsedWid,
+            appName: args["app"] as? String
+        )
+        if delivery.mode == "background", let bgApp = delivery.app {
+            var bgLabel: String? = nil
+            if action != "move" && action != "scroll" && AXIsProcessTrusted() {
+                let appElem = makeTimedAppElement(pid: bgApp.processIdentifier)
+                var hitEl: AXUIElement?
+                if AXUIElementCopyElementAtPosition(appElem, Float(x), Float(y), &hitEl) == .success, let el = hitEl {
+                    let fp = axFingerprintAttrs(el)
+                    let joined = [fp.title, fp.desc].filter { !$0.isEmpty }.joined(separator: " ")
+                    if !joined.isEmpty { bgLabel = joined }
+                }
+            }
+            try enforceWritePolicy(
+                bundleId: bgApp.bundleIdentifier,
+                appName: bgApp.localizedName,
+                targetLabel: bgLabel,
+                confirmSensitive: confirmSensitive,
+                kind: .click
+            )
+        } else if action == "scroll" {
+            for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
+                try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
+            }
+        } else if action != "move" {
+            for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
+                try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: hit.label, confirmSensitive: confirmSensitive, kind: .click)
+            }
+            if action == "drag", let tx = toX, let ty = toY {
+                for dstHit in inspectWriteTargetsAtPoint(x: tx, y: ty) {
+                    try enforceWritePolicy(bundleId: dstHit.bundleId, appName: dstHit.appName, targetLabel: dstHit.label, confirmSensitive: confirmSensitive, kind: .click)
+                }
+            }
+        }
+        var visualWid = parsedWid
+        if verifyVisualChange && visualWid == nil, let bgApp = delivery.app {
+            let appElem = makeTimedAppElement(pid: bgApp.processIdentifier)
+            let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) ?? []
+            if wins.count == 1 { visualWid = axWindowId(of: wins[0]) }
+        }
+        var beforeTmp: String? = nil
+        var afterTmp: String? = nil
+        defer {
+            if let p = beforeTmp { try? FileManager.default.removeItem(atPath: p) }
+            if let p = afterTmp { try? FileManager.default.removeItem(atPath: p) }
+        }
+        if verifyVisualChange, let vwid = visualWid {
+            if let info = findWindowBoundsAndPid(windowId: vwid), info.pid > 0,
+               let owner = NSRunningApplication(processIdentifier: info.pid) {
+                try enforceReadPolicy(bundleId: owner.bundleIdentifier, appName: owner.localizedName)
+            }
+            let tmpPath = NSTemporaryDirectory() + "agy-vdiff-before-\(UUID().uuidString.prefix(8)).jpg"
+            if let cap = try? captureScreenOrWindow(windowId: vwid, region: nil, outputPath: tmpPath, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
+                beforeTmp = cap.savedPath
+            }
+        }
+        let deltaY = (args["deltaY"] as? NSNumber)?.int32Value ?? -300
+        let deltaX = (args["deltaX"] as? NSNumber)?.int32Value ?? 0
+        let mods = args["modifiers"] as? [String]
+        var res = try performMouseAction(
+            action: action, x: x, y: y, toX: toX, toY: toY,
+            deltaX: deltaX, deltaY: deltaY, modifiers: mods,
+            deliveryMode: delivery.mode, targetPid: delivery.pid
+        )
+        if verifyVisualChange {
+            if let bPath = beforeTmp, let vwid = visualWid {
+                usleep(160_000)
+                let tmpAfter = NSTemporaryDirectory() + "agy-vdiff-after-\(UUID().uuidString.prefix(8)).jpg"
+                if let capAfter = try? captureScreenOrWindow(windowId: vwid, region: nil, outputPath: tmpAfter, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
+                    afterTmp = capAfter.savedPath
+                    if let diff = computeVisualDiff(beforePath: bPath, afterPath: capAfter.savedPath) {
+                        res["visualDiff"] = visualDiffDict(diff)
+                        if delivery.mode == "background" && !diff.changed && action != "move" {
+                            res["backgroundIgnoredSuspected"] = true
+                            res["hint"] = "No visual change detected after background CGEventPostToPid; target app may ignore background CGEvents. Retry with desktop_ax_press or deliveryMode='hid'."
+                        }
+                    }
+                }
+            } else {
+                res["visualDiffSkipped"] = "Pass windowId (or single-window background target) to enable verifyVisualChange."
+            }
+        }
+        return res
+
+    case "desktop_keyboard":
+        let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        let delivery = try validateDeliveryTarget(
+            deliveryMode: args["deliveryMode"] as? String,
+            pid: try parseOptionalPid(args),
+            windowId: try parseOptionalWindowId(args),
+            appName: args["app"] as? String
+        )
+        let policyApp = delivery.app ?? NSWorkspace.shared.frontmostApplication
+        let focusedLabel = inspectFocusedKeyboardLabel(app: policyApp)
+        let typedPreview = (args["text"] as? String)
+        let combinedLabel = [focusedLabel, typedPreview].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " | ")
+        try enforceWritePolicy(
+            bundleId: policyApp?.bundleIdentifier,
+            appName: policyApp?.localizedName,
+            targetLabel: combinedLabel.isEmpty ? nil : combinedLabel,
+            confirmSensitive: confirmSensitive,
+            kind: .keyboard
+        )
+        var actionsDone: [String] = []
+        if let text = args["text"] as? String, !text.isEmpty {
+            try typeUnicodeText(text, deliveryMode: delivery.mode, targetPid: delivery.pid)
+            actionsDone.append("typed(\(text.count) chars)")
+        }
+        if let combo = args["keyCombo"] as? String, !combo.isEmpty {
+            try sendKeyCombo(combo, deliveryMode: delivery.mode, targetPid: delivery.pid)
+            actionsDone.append("keyCombo(\(combo))")
+        }
+        if actionsDone.isEmpty {
+            throw NSError(domain: "agy.computer-use", code: 44, userInfo: [NSLocalizedDescriptionKey: "Provide either 'text' or 'keyCombo'."])
+        }
+        var res: [String: Any] = ["ok": true, "deliveryMode": delivery.mode, "executed": actionsDone]
+        if delivery.mode == "background", let pid = delivery.pid {
+            res["pid"] = pid
+        }
+        return res
+
+    case "desktop_clipboard":
+        return try handleRichClipboard(args: args)
+
+    default:
+        throw NSError(domain: "agy.computer-use", code: 404, userInfo: [NSLocalizedDescriptionKey: "Unknown tool: \(name)"])
+    }
+}

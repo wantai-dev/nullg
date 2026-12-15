@@ -1,0 +1,8 @@
+.DS_Store
+node_modules/
+chrome-extension/generated_config.js
+packages/computer-use/.build/
+packages/computer-use/bin/
+*.log
+tmp/
+dist/

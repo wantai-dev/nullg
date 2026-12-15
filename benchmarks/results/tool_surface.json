@@ -1,0 +1,102 @@
+{
+  "version": "2.1.0",
+  "timestamp": "2026-12-14T20:11:15.881Z",
+  "gitSha": "72ddb52",
+  "gitDirty": false,
+  "aneCompilerService": {
+    "before": {
+      "running": false,
+      "pid": null,
+      "cpuPct": 0,
+      "cpuTime": null
+    },
+    "after": {
+      "running": false,
+      "pid": null,
+      "cpuPct": 0,
+      "cpuTime": null
+    }
+  },
+  "host": {
+    "macVersion": "27.2",
+    "macBuild": "26B123",
+    "arch": "arm64"
+  },
+  "binaryIdentity": {
+    "computerUseBin": "packages/computer-use/bin/agy-computer-use-mcp",
+    "computerUseSha256": "8887deb9185b",
+    "sameBinaryForBaselineAndProxy": true
+  },
+  "cuaDriverIncluded": true,
+  "baseline": {
+    "totalTools": 93,
+    "totalSchemaBytes": 252152,
+    "estSchemaTokens": 63039,
+    "breakdown": [
+      {
+        "name": "agy-chrome-bridge",
+        "version": "2.1.0",
+        "tools": 16,
+        "bytes": 23871,
+        "estTokens": 5968,
+        "initMs": 44.3
+      },
+      {
+        "name": "agy-computer-use",
+        "version": "2.1.0",
+        "tools": 14,
+        "bytes": 16464,
+        "estTokens": 4116,
+        "initMs": 14.8
+      },
+      {
+        "name": "cua-driver",
+        "version": "0.73.1",
+        "tools": 63,
+        "bytes": 211817,
+        "estTokens": 52955,
+        "initMs": 95
+      }
+    ]
+  },
+  "coreProxy": {
+    "version": "2.1.0",
+    "totalTools": 24,
+    "totalSchemaBytes": 36018,
+    "estSchemaTokens": 9005,
+    "initMs": 83.3,
+    "tools": [
+      "chrome_list_browsers",
+      "chrome_list_tabs",
+      "chrome_open_tab",
+      "chrome_close_tab",
+      "chrome_navigate",
+      "chrome_snapshot",
+      "chrome_interact",
+      "chrome_batch",
+      "chrome_eval",
+      "chrome_upload_files",
+      "chrome_dialog",
+      "chrome_diagnostics",
+      "desktop_list_windows",
+      "desktop_screenshot",
+      "desktop_ocr",
+      "desktop_ax_tree",
+      "desktop_ax_press",
+      "desktop_ax_batch",
+      "desktop_invoke_menu",
+      "desktop_window_control",
+      "desktop_app",
+      "desktop_mouse",
+      "desktop_keyboard",
+      "desktop_clipboard"
+    ]
+  },
+  "delta": {
+    "toolCountReductionPct": 74.2,
+    "schemaBytesReductionPct": 85.7,
+    "directCallP50Ms": 0.91,
+    "proxyCallP50Ms": 1.42,
+    "proxyOverheadMs": 0.51
+  }
+}

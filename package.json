@@ -1,0 +1,43 @@
+{
+  "name": "nullg",
+  "version": "2.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "description": "NullG — Zero-hijack local Chrome Extension MCP Bridge (multi-profile, cross-origin iframe, isolated windows, one-step observe, CSS grid/zoom snapshot, ocr_click, dialog autoHandle, CWS nativeMessaging + kill switch) + Native Apple Silicon macOS Computer Use MCP Server (batched AX IPC + cross-locale aliases + diff, auto-recycling SCK & Vision OCR workers, ImageIO GIF replay, 5-tier policy) + 24-tool Core Proxy",
+  "homepage": "https://github.com/wantai-dev/nullg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wantai-dev/nullg.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wantai-dev/nullg/issues"
+  },
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "antigravity",
+    "chrome-extension",
+    "macos",
+    "swift",
+    "ai-agents",
+    "browser-automation"
+  ],
+  "scripts": {
+    "install-plugins": "node ./scripts/install.mjs",
+    "install-chrome-only": "node ./scripts/install.mjs --chrome-only",
+    "install-core-proxy": "node ./scripts/install.mjs --with-core-proxy",
+    "reload-extension": "node ./scripts/reload_extension.mjs",
+    "test": "node ./tests/verify_all.mjs",
+    "bench": "node ./benchmarks/run_bench.mjs",
+    "bench:compare": "node ./benchmarks/run_bench.mjs --compare-cua",
+    "bench:surface": "node ./benchmarks/bench_tool_surface.mjs",
+    "race:server": "node ./benchmarks/e2e_race/server.mjs",
+    "build:cws": "node ./scripts/build_cws_package.mjs",
+    "register-native-host": "node ./scripts/register_native_host.mjs",
+    "export:oss": "node ./scripts/export_oss_snapshot.mjs"
+  }
+}
