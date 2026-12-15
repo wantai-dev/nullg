@@ -1,11 +1,11 @@
-# NullG（`v2.1.0`）
+# NullG（`v1.0.0`）
 
 **面向 Google Antigravity 与标准 MCP Agent 的零抢鼠、fail-closed 后台 Computer Use 套件。**
 
 [English](./README.md) · [隐私政策](./PRIVACY.md) · [安全策略](./SECURITY.md) · [CWS 提审指南](./docs/CWS_REVIEW_GUIDE.md) · [工具面 A/B 测算 JSON](./benchmarks/results/tool_surface.json) · [可复现隐私安全竞速协议](./benchmarks/e2e_race/README.md)
 
 <p align="center">
-  <img src="./docs/assets/nullg-zero-hijack-demo.gif" alt="NullG v2.1.0 零抢焦 Computer Use 演示" width="900" />
+  <img src="./docs/assets/nullg-zero-hijack-demo.gif" alt="NullG v1.0.0 零抢焦 Computer Use 演示" width="900" />
 </p>
 
 ### 为什么选 NullG？
@@ -31,11 +31,11 @@ npm run install-chrome-only
 
 随后在 Chrome 打开 `chrome://extensions` 开启开发者模式，点击「加载已解压的扩展程序」选择 `./chrome-extension`（图标变绿显示 **ON** 即连通）。
 
-### 真机 8 项同题实测（`NullG v2.1.0` vs `v2.0.0` vs Codex CLI `0.177.1`）
+### 真机 8 项同题实测（`NullG v1.0.0` vs 预发布基线 vs Codex CLI `0.177.1`）
 
 在 Apple Silicon macOS 27.2（Build `26B123`）上使用可复现隐私安全本地夹具 `npm run race:server` 实测（纯默认 Core 24，零额外工具覆盖）：
 
-| 维度 / 题目 | **NullG `v2.1.0`** | NullG `v2.0.0` | Codex CLI `0.177.1`（`gpt-6.2-sol`） |
+| 维度 / 题目 | **NullG `v1.0.0`** | 预发布基线 | Codex CLI `0.177.1`（`gpt-6.2-sol`） |
 | :--- | :--- | :--- | :--- |
 | **总通过率（8 项）** | **8/8 PASS（100%）** + 原生 GIF | 8/8 PASS + GIF | 4/8 PASS · 1 PARTIAL · 3 桌面不可用 |
 | **原生 macOS 桌面（T1/T2/1Password 拦截）** | **3/3 PASS**（T1 跨语言 `titles` 盲打 0 B 预拉树；`POLICY_BLOCKED` 26.9 ms） | 3/3 PASS（需先拉 10.9 KB 全树） | **0/3 UNAVAILABLE**（无原生桌面后端） |
@@ -97,7 +97,7 @@ flowchart TD
 
 ## 历史冻结实测基准（`v1.8.0` 基线，`c9158d3`）
 
-测试基线：冻结干净签名提交 **`c9158d3`**（更名 `NullG` 前实测，`gitDirty: false`，二进制 `mcp=553c31b2e260`、`sck=67f140f0f554`、`ocr=337afbda56d6`、`ocr_worker=9c7a5001a3fc`；当前 `v2.1.0` Core 24 工具面见 [tool_surface.json](./benchmarks/results/tool_surface.json)），**macOS 27.2（Build 26B123），Apple Silicon（`arm64`），8 核 / 16 GB**，**全程 `Frontmost App Unchanged: true`**，`ANECompilerService` 零 CPU 增量（前后均为 `1:59.53`，`OCR rev pin = 2`）。
+测试基线：冻结干净签名提交 **`c9158d3`**（更名 `NullG` 前实测，`gitDirty: false`，二进制 `mcp=553c31b2e260`、`sck=67f140f0f554`、`ocr=337afbda56d6`、`ocr_worker=9c7a5001a3fc`；当前 `v1.0.0` Core 24 工具面见 [tool_surface.json](./benchmarks/results/tool_surface.json)），**macOS 27.2（Build 26B123），Apple Silicon（`arm64`），8 核 / 16 GB**，**全程 `Frontmost App Unchanged: true`**，`ANECompilerService` 零 CPU 增量（前后均为 `1:59.53`，`OCR rev pin = 2`）。
 
 ### 1. 核心速度与同机 `cua-driver` 对比
 
@@ -119,7 +119,7 @@ flowchart TD
 | **全量栈**（`chrome-bridge` 16 + `computer-use` 14 + `cua-driver` 63） | 93 | 239,822 B | ~59,957 | — / 2.13ms（直连） |
 | **`v1.6.0` 核心代理**（含 `cua-driver` 3 工具） | 18 | 42,610 B | ~10,653 | 129.1ms / 2.17ms |
 | **`v1.8.0` 核心代理**（10 Chrome + 12 macOS，`cua` 按需开启） | **22**（**-76.3%**） | **23,564 B**（**-90.2%**） | **~5,891** | **94.8ms** / **2.01ms**（`-0.12ms`） |
-| **`v2.1.0` 核心代理**（默认 12 Chrome + 12 macOS，`cua` 按需开启） | **24**（**-74.2%**） | **36,018 B**（**-85.7%**） | **~9,005** | **83.3ms** / **1.42ms**（`+0.51ms`） |
+| **`v1.0.0` 核心代理**（默认 12 Chrome + 12 macOS，`cua` 按需开启） | **24**（**-74.2%**） | **36,018 B**（**-85.7%**） | **~9,005** | **83.3ms** / **1.42ms**（`+0.51ms`） |
 
 ---
 
@@ -127,7 +127,7 @@ flowchart TD
 
 标注说明：**`[实测]`** 为本机实测事实；**`[公开资料]`** 为 2026 官方文档与媒体报道（无跨厂商同条件 ms 跑分）。
 
-| 维度 | `NullG`（`v1.6.0`+ / `v2.0.0`，按需 `cua-driver`） | Claude Computer Use（Code CLI / Desktop） | OpenAI Codex macOS App |
+| 维度 | `NullG`（`v1.0.0`，按需 `cua-driver`） | Claude Computer Use（Code CLI / Desktop） | OpenAI Codex macOS App |
 | :--- | :--- | :--- | :--- |
 | **定位与可移植性** | `[实测]` 开源 macOS `arm64` MCP 插件，支持 Antigravity / Claude Code 等 | `[公开资料]` 闭源第一方原生集成 | `[公开资料]` 闭源第一方 macOS 应用与工作台 |
 | **后台与焦点隔离** | `[实测]` 单路后台 AX + SkyLight（`front_same = true`）；Canvas 兜底占前台 | `[公开资料]` CLI 桌面层为独占接管（`Esc` 中止） | `[公开资料]` 多 App 并行后台虚拟光标 |
@@ -150,7 +150,7 @@ flowchart TD
 
 ---
 
-## 模块目录结构（`v2.1.0`）
+## 模块目录结构（`v1.0.0`）
 
 - `packages/chrome-bridge/`：`hub.mjs`、`mcp_server.mjs`、`ocr_client.mjs`（常驻 Apple Vision `ocr_worker` 客户端）、`native_host.mjs`（32-bit LE Native Messaging）、`narrow_tools.mjs`（上传校验/隔离拷贝与脱敏）、`reload_manager.mjs`、`profile_router.mjs`、`snapshot_registry.mjs`、`snapshot_diff.mjs`、`content_security.mjs`、`config.mjs`、`ws_server.mjs`。
 - `packages/computer-use/Sources/`：原生 Swift MCP（`main.swift` + `mcp/*.swift` + `ocr_worker.swift` + `sck_helper.swift` + `ocr_helper.swift`）。

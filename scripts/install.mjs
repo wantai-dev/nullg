@@ -13,7 +13,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const PLUGINS_ROOT = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const LOCAL_NODE_BIN = path.join(os.homedir(), '.local', 'bin', 'node');
 const NODE_BIN = fs.existsSync(LOCAL_NODE_BIN) ? LOCAL_NODE_BIN : process.execPath;
-const TARGET_VERSION = '2.1.0';
+const TARGET_VERSION = '1.0.0';
 const EXPECTED_HUB_SCRIPT = path.join(REPO_ROOT, 'packages', 'chrome-bridge', 'hub.mjs');
 
 function realpathSafe(p) {
@@ -679,7 +679,7 @@ name: chrome-bridge
 description: Control the user's real signed-in Chrome browser across multiple Chrome profiles via the 12 Chrome tools exposed in agy-computer-use-core (incl. one-step observe, grid/zoom visual snapshots, ocr_click, dialog autoHandle, upload, and redacted console/network diagnostics) without port 9222 popups.
 ---
 
-# NullG Chrome Bridge Workflow (Core 24 Profile, v2.1.0)
+# NullG Chrome Bridge Workflow (Core 24 Profile, v1.0.0)
 
 Default Chrome tools in \`agy-computer-use-core\` (12):
 \`chrome_list_browsers\`, \`chrome_list_tabs\`, \`chrome_open_tab\`, \`chrome_navigate\`, \`chrome_close_tab\`, \`chrome_snapshot\`, \`chrome_interact\`, \`chrome_batch\`, \`chrome_eval\`, \`chrome_upload_files\`, \`chrome_dialog\`, \`chrome_diagnostics\`.
@@ -706,7 +706,7 @@ name: macos-computer-use
 description: Unified fast macOS GUI & desktop automation routing across 24 native-schema tools in agy-computer-use-core (12 Chrome + 12 native macOS; optional cua-driver via NULLG_PROXY_INCLUDE_CUA=1).
 ---
 
-# Unified macOS Computer Use Routing (Core 24 Profile, v2.1.0)
+# Unified macOS Computer Use Routing (Core 24 Profile, v1.0.0)
 
 Default \`agy-computer-use-core\` allowlist (24 tools, zero default \`cua-driver\` overhead):
 - **Chrome (12)**: \`chrome_list_browsers\`, \`chrome_list_tabs\`, \`chrome_open_tab\`, \`chrome_navigate\`, \`chrome_close_tab\`, \`chrome_snapshot\`, \`chrome_interact\`, \`chrome_batch\`, \`chrome_eval\`, \`chrome_upload_files\`, \`chrome_dialog\`, \`chrome_diagnostics\`

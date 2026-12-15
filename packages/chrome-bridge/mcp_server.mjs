@@ -12,7 +12,7 @@ import { parseOptionalFrameId } from './snapshot_registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_SCRIPT = path.join(__dirname, 'hub.mjs');
-const SERVER_VERSION = '2.1.0';
+const SERVER_VERSION = '1.0.0';
 
 const OBSERVE_OPTION_SCHEMA = {
   oneOf: [

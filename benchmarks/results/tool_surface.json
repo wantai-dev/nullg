@@ -1,7 +1,7 @@
 {
-  "version": "2.1.0",
-  "timestamp": "2026-12-14T20:11:15.881Z",
-  "gitSha": "72ddb52",
+  "version": "1.0.0",
+  "timestamp": "2026-12-15T21:05:27.627Z",
+  "gitSha": "bed4543",
   "gitDirty": false,
   "aneCompilerService": {
     "before": {
@@ -24,7 +24,7 @@
   },
   "binaryIdentity": {
     "computerUseBin": "packages/computer-use/bin/agy-computer-use-mcp",
-    "computerUseSha256": "8887deb9185b",
+    "computerUseSha256": "3a8ae0bb2fa7",
     "sameBinaryForBaselineAndProxy": true
   },
   "cuaDriverIncluded": true,
@@ -35,19 +35,19 @@
     "breakdown": [
       {
         "name": "agy-chrome-bridge",
-        "version": "2.1.0",
+        "version": "1.0.0",
         "tools": 16,
         "bytes": 23871,
         "estTokens": 5968,
-        "initMs": 44.3
+        "initMs": 91
       },
       {
         "name": "agy-computer-use",
-        "version": "2.1.0",
+        "version": "1.0.0",
         "tools": 14,
         "bytes": 16464,
         "estTokens": 4116,
-        "initMs": 14.8
+        "initMs": 78.4
       },
       {
         "name": "cua-driver",
@@ -55,16 +55,16 @@
         "tools": 63,
         "bytes": 211817,
         "estTokens": 52955,
-        "initMs": 95
+        "initMs": 296.9
       }
     ]
   },
   "coreProxy": {
-    "version": "2.1.0",
+    "version": "1.0.0",
     "totalTools": 24,
     "totalSchemaBytes": 36018,
     "estSchemaTokens": 9005,
-    "initMs": 83.3,
+    "initMs": 146.5,
     "tools": [
       "chrome_list_browsers",
       "chrome_list_tabs",
@@ -95,8 +95,8 @@
   "delta": {
     "toolCountReductionPct": 74.2,
     "schemaBytesReductionPct": 85.7,
-    "directCallP50Ms": 0.91,
-    "proxyCallP50Ms": 1.42,
-    "proxyOverheadMs": 0.51
+    "directCallP50Ms": 2.56,
+    "proxyCallP50Ms": 1.29,
+    "proxyOverheadMs": -1.27
   }
 }

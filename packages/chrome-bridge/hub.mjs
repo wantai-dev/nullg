@@ -34,7 +34,7 @@ import { createLocalOcrClient } from './ocr_client.mjs';
 import { upgradeToWebSocket } from './ws_server.mjs';
 
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
-const HUB_VERSION = '2.1.0';
+const HUB_VERSION = '1.0.0';
 const HUB_CAPABILITIES = Object.freeze([
   'cancel_batch',
   'reload_extension',

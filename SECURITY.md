@@ -3,8 +3,8 @@
 ## Supported Versions
 | Version | Supported |
 | :--- | :--- |
-| `2.x` | Yes |
-| `< 2.0.0` | No (upgrade to `2.x`) |
+| `1.x` | Yes |
+| `< 1.0.0` | No (upgrade to `1.x`) |
 
 ## Threat Model & Built-In Guardrails
 NullG provides high-privilege local browser and Apple Silicon macOS desktop automation. Defense-in-depth controls are enforced at every boundary:

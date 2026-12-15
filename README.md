@@ -1,11 +1,11 @@
-# NullG (`v2.1.0`)
+# NullG (`v1.0.0`)
 
 **Zero-hijack, fail-closed background Computer Use for real Chrome & Apple Silicon macOS** — built for **Google Antigravity** and standard MCP agents.
 
 [简体中文](./README.zh-CN.md) · [Privacy Policy](./PRIVACY.md) · [Security Policy](./SECURITY.md) · [CWS Review Guide](./docs/CWS_REVIEW_GUIDE.md) · [Tool-Surface A/B JSON](./benchmarks/results/tool_surface.json) · [Reproducible E2E Race Protocol](./benchmarks/e2e_race/README.md)
 
 <p align="center">
-  <img src="./docs/assets/nullg-zero-hijack-demo.gif" alt="NullG v2.1.0 Zero-Hijack Computer Use Demo" width="900" />
+  <img src="./docs/assets/nullg-zero-hijack-demo.gif" alt="NullG v1.0.0 Zero-Hijack Computer Use Demo" width="900" />
 </p>
 
 ### Why NullG?
@@ -31,11 +31,11 @@ npm run install-chrome-only
 
 Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `./chrome-extension` (badge turns green **ON**).
 
-### Live 8-Task Real-Machine Benchmark (`v2.1.0` vs `v2.0.0` vs Codex CLI `0.177.1`)
+### Live 8-Task Real-Machine Benchmark (`v1.0.0` vs Pre-Release Baseline vs Codex CLI `0.177.1`)
 
 Measured on Apple Silicon macOS 27.2 (`Build 26B123`) using the reproducible privacy-safe local fixture `npm run race:server` (pure stock Core 24, zero extra-tool overrides):
 
-| Metric / Task | **NullG `v2.1.0`** | NullG `v2.0.0` | Codex CLI `0.177.1` (`gpt-6.2-sol`) |
+| Metric / Task | **NullG `v1.0.0`** | Pre-Release Baseline | Codex CLI `0.177.1` (`gpt-6.2-sol`) |
 | :--- | :--- | :--- | :--- |
 | **Pass Rate (8 Tasks)** | **8/8 PASS (100%)** + GIF | 8/8 PASS + GIF | 4/8 PASS · 1 PARTIAL · 3 desktop N/A |
 | **Native macOS Desktop (T1/T2/1Password Guard)** | **3/3 PASS** (`0 B` prior AX tree on T1 via cross-locale `titles`; `POLICY_BLOCKED` 26.9 ms) | 3/3 PASS (10.9 KB prior AX dump) | **0/3 UNAVAILABLE** (no desktop backend) |
@@ -97,7 +97,7 @@ flowchart TD
 
 ## Historical Frozen Benchmarks (`v1.8.0` Baseline, `c9158d3`)
 
-Measured on frozen clean signed commit **`c9158d3`** prior to the `NullG` brand rename (`gitDirty: false`, binaries `mcp=553c31b2e260`, `sck=67f140f0f554`, `ocr=337afbda56d6`, `ocr_worker=9c7a5001a3fc`, `chrome-bridge=1.8.0`; see [tool_surface.json](./benchmarks/results/tool_surface.json) for current `v2.1.0` Core 24 tool-surface numbers), **macOS 27.2 (Build 26B123), Apple Silicon (`arm64`), 8 CPUs, 16 GB RAM**, **`Frontmost App Unchanged: true`**, `ANECompilerService` 0% CPU delta (`1:59.53` before & after, `OCR rev pin = 2`).
+Measured on frozen clean signed commit **`c9158d3`** prior to the `NullG` brand rename (`gitDirty: false`, binaries `mcp=553c31b2e260`, `sck=67f140f0f554`, `ocr=337afbda56d6`, `ocr_worker=9c7a5001a3fc`, `chrome-bridge=1.8.0`; see [tool_surface.json](./benchmarks/results/tool_surface.json) for current `v1.0.0` Core 24 tool-surface numbers), **macOS 27.2 (Build 26B123), Apple Silicon (`arm64`), 8 CPUs, 16 GB RAM**, **`Frontmost App Unchanged: true`**, `ANECompilerService` 0% CPU delta (`1:59.53` before & after, `OCR rev pin = 2`).
 
 ### 1. Core Speed & Same-Run `cua-driver` Comparison
 
@@ -119,7 +119,7 @@ Measured on frozen clean signed commit **`c9158d3`** prior to the `NullG` brand 
 | **Full Stack** (`chrome-bridge` 16 + `computer-use` 14 + `cua-driver` 63) | 93 | 239,822 B | ~59,957 | — / 2.13ms (direct) |
 | **`v1.6.0` Core Proxy** (with `cua-driver` 3 tools) | 18 | 42,610 B | ~10,653 | 129.1ms / 2.17ms |
 | **`v1.8.0` Core Proxy** (10 Chrome + 12 macOS, `cua` opt-in) | **22** (`-76.3%`) | **23,564 B** (**`-90.2%`**) | **~5,891** | **94.8ms** / **2.01ms** (`-0.12ms`) |
-| **`v2.1.0` Core Proxy** (default 12 Chrome + 12 macOS, `cua` opt-in) | **24** (`-74.2%`) | **36,018 B** (**`-85.7%`**) | **~9,005** | **83.3ms** / **1.42ms** (`+0.51ms`) |
+| **`v1.0.0` Core Proxy** (default 12 Chrome + 12 macOS, `cua` opt-in) | **24** (`-74.2%`) | **36,018 B** (**`-85.7%`**) | **~9,005** | **83.3ms** / **1.42ms** (`+0.51ms`) |
 
 ---
 
@@ -127,7 +127,7 @@ Measured on frozen clean signed commit **`c9158d3`** prior to the `NullG` brand 
 
 Tags distinguish **`[Measured]`** (reproduced on this machine) from **`[Public Docs]`** (2026 official documentation/reporting; no identical cross-vendor ms benchmark exists).
 
-| Dimension | `NullG` (`v1.6.0`+ / `v2.0.0`, opt-in `cua-driver`) | Claude Computer Use (Code CLI / Desktop) | OpenAI Codex macOS App |
+| Dimension | `NullG` (`v1.0.0`, opt-in `cua-driver`) | Claude Computer Use (Code CLI / Desktop) | OpenAI Codex macOS App |
 | :--- | :--- | :--- | :--- |
 | **Scope & Portability** | `[Measured]` Open-source macOS `arm64` MCP plugins; works in Antigravity, Claude Code, etc. | `[Public Docs]` First-party closed integration on macOS | `[Public Docs]` First-party closed macOS app + workspace ecosystem |
 | **Background / Cursor Isolation** | `[Measured]` Single-stream background AX + SkyLight (`front_same = true`); Canvas fallback uses foreground | `[Public Docs]` CLI desktop layer takes exclusive control (`Esc` to abort) | `[Public Docs]` Multi-app parallel background virtual cursors |
@@ -153,7 +153,7 @@ Tags distinguish **`[Measured]`** (reproduced on this machine) from **`[Public D
 
 ---
 
-## Module Layout (`v2.1.0`)
+## Module Layout (`v1.0.0`)
 
 - `packages/chrome-bridge/`: `hub.mjs`, `mcp_server.mjs`, `ocr_client.mjs` (persistent Apple Vision `ocr_worker` bridge), `native_host.mjs` (32-bit LE Native Messaging), `narrow_tools.mjs` (upload validation/staging & redaction), `reload_manager.mjs`, `profile_router.mjs`, `snapshot_registry.mjs`, `snapshot_diff.mjs`, `content_security.mjs`, `config.mjs`, `ws_server.mjs`.
 - `packages/computer-use/Sources/`: Swift MCP server (`main.swift` + modular `mcp/*.swift` + `ocr_worker.swift` + `sck_helper.swift` + `ocr_helper.swift`).
