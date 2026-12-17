@@ -200,7 +200,7 @@ export async function runReloadHubAndRoutingSuite({ tempRoot, createBridgeHub, t
     try {
       // Verify Hub /health exposes version + cancel_batch & reload_extension capabilities
       const healthRes = await (await fetch(`http://127.0.0.1:${spBound}/health`)).json();
-      assert.equal(healthRes.version, '1.0.1');
+      assert.equal(healthRes.version, '1.0.2');
       assert.ok(Array.isArray(healthRes.capabilities) && healthRes.capabilities.includes('cancel_batch') && healthRes.capabilities.includes('reload_extension') && healthRes.capabilities.includes('snapshot_diff') && healthRes.capabilities.includes('narrow_chrome_tools') && healthRes.capabilities.includes('v21_observe_ocr_dialog'));
 
       await spMcp.request('initialize', { protocolVersion: '2024-11-05' });

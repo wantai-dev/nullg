@@ -372,6 +372,7 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
     let windowId = try parseOptionalWindowId(args)
     let stopOnError = try parseOptionalBool(args, key: "stopOnError", defaultValue: true)
     let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+    let restoreFocus = try parseOptionalBool(args, key: "restoreFocus", defaultValue: true)
     for step in steps {
         _ = try parseOptionalBool(step, key: "exact", defaultValue: false)
         _ = try parseOptionalBool(step, key: "skipFingerprintCheck", defaultValue: false)
@@ -386,6 +387,7 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
         _ = try parseOptionalBool(obs, key: "includeTree", defaultValue: true)
         _ = try parseOptionalBool(obs, key: "includeScreenshot", defaultValue: false)
         _ = try parseOptionalBool(obs, key: "grid", defaultValue: false)
+        _ = try parseOptionalBoundedInt(obs, key: "waitMs", min: 0, max: 2000, defaultValue: 0)
     }
 
     let targetApp = try resolveRunningAppStrict(
@@ -408,6 +410,13 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
         kind: batchHasOnlyReads ? .read : .click
     )
 
+    let obsDict = args["observe"] as? [String: Any]
+    let obsWantsTree = (obsDict != nil) ? (try parseOptionalBool(obsDict!, key: "includeTree", defaultValue: true)) : false
+    let nonAxActions: Set<String> = ["click", "scroll", "drag", "type_text", "key_combo", "sleep", "ocr_click"]
+    let allNonAxSteps = steps.allSatisfy { s in
+        let a = (s["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return nonAxActions.contains(a)
+    }
     let appElem = makeTimedAppElement(pid: targetApp.processIdentifier)
     var effectiveWid = windowId
     if effectiveWid == nil {
@@ -448,8 +457,14 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                 effectiveWid = lockedWid
             }
         }
-    } else {
+    } else if !allNonAxSteps || obsWantsTree {
         _ = try resolveTargetAXWindows(appElem: appElem, windowId: effectiveWid)
+    } else if let ew = effectiveWid {
+        guard let info = findWindowBoundsAndPid(windowId: ew), info.pid == targetApp.processIdentifier else {
+            throw NSError(domain: "agy.computer-use", code: 50, userInfo: [
+                NSLocalizedDescriptionKey: "WINDOW_NOT_FOUND: windowId=\(ew) not found or does not belong to pid=\(targetApp.processIdentifier)."
+            ])
+        }
     }
 
     let tBatch0 = CFAbsoluteTimeGetCurrent()
@@ -458,6 +473,18 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
     var completedSteps = 0
     var failedStepIndex: Int? = nil
 
+    func stepsRequireHid(_ list: [[String: Any]]) -> Bool {
+        for s in list {
+            let dm = (s["deliveryMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if dm == "hid" { return true }
+            if let nested = s["steps"] as? [[String: Any]], stepsRequireHid(nested) { return true }
+        }
+        return false
+    }
+    let batchNeedsHid = stepsRequireHid(steps)
+    var batchFlashMeta: FlashHidResult? = nil
+
+    func executeAllBatchSteps() throws {
     func interpolateBatchVars(_ raw: String) throws -> String {
         guard raw.contains("{{") else { return raw }
         var out = raw
@@ -1163,13 +1190,26 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                 }
                 return ["index": idx, "action": "loop_until", "ok": true, "satisfied": false, "iterations": iterations]
 
-            case "click", "scroll":
+            case "click", "scroll", "drag":
                 guard let x = jsonFiniteDouble(step["x"]),
                       let y = jsonFiniteDouble(step["y"]),
                       abs(x) <= 1_000_000, abs(y) <= 1_000_000 else {
                     throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
                         NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) \(action) requires finite numeric 'x' and 'y'."
                     ])
+                }
+                var toXVal: Double? = nil
+                var toYVal: Double? = nil
+                if action == "drag" {
+                    guard let tx = jsonFiniteDouble(step["toX"]),
+                          let ty = jsonFiniteDouble(step["toY"]),
+                          abs(tx) <= 1_000_000, abs(ty) <= 1_000_000 else {
+                        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                            NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) drag requires finite numeric 'toX' and 'toY'."
+                        ])
+                    }
+                    toXVal = tx
+                    toYVal = ty
                 }
                 guard let widForInput = effectiveWid else {
                     throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
@@ -1180,6 +1220,24 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                 guard dMode == "background" || dMode == "hid" else {
                     throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
                         NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) \(action) deliveryMode must be 'background' or 'hid'."
+                    ])
+                }
+                let deltaY = Int32(try parseOptionalBoundedInt(step, key: "deltaY", min: -100_000, max: 100_000, defaultValue: -300))
+                let deltaX = Int32(try parseOptionalBoundedInt(step, key: "deltaX", min: -100_000, max: 100_000, defaultValue: 0))
+                let repeatCount = try parseOptionalBoundedInt(step, key: "repeatCount", min: 1, max: 30, defaultValue: 1)
+                let intervalMs = try parseOptionalBoundedInt(step, key: "intervalMs", min: 10, max: 200, defaultValue: 25)
+                let dragSteps = try parseOptionalBoundedInt(step, key: "dragSteps", min: 1, max: 60, defaultValue: 12)
+                let stepDelayMs = try parseOptionalBoundedInt(step, key: "stepDelayMs", min: 5, max: 100, defaultValue: 12)
+                let holdStartMs = try parseOptionalBoundedInt(step, key: "holdStartMs", min: 0, max: 500, defaultValue: 0)
+                let holdEndMs = try parseOptionalBoundedInt(step, key: "holdEndMs", min: 0, max: 500, defaultValue: 0)
+                if action == "scroll" && (repeatCount - 1) * intervalMs > 5000 {
+                    throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                        NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) scroll gesture duration exceeds 5000ms cap."
+                    ])
+                }
+                if action == "drag" && (holdStartMs + dragSteps * stepDelayMs + holdEndMs) > 5000 {
+                    throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                        NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) drag gesture duration exceeds 5000ms cap."
                     ])
                 }
                 guard let winList = CGWindowListCopyWindowInfo([.optionIncludingWindow], widForInput) as? [[String: Any]],
@@ -1201,6 +1259,13 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
                         NSLocalizedDescriptionKey: "OUT_OF_WINDOW_BOUNDS: Step \(idx) \(action) target (\(safeRoundedInt(x)),\(safeRoundedInt(y))) is outside windowId=\(widForInput) bounds (\(safeRoundedInt(wx)),\(safeRoundedInt(wy)),\(safeRoundedInt(ww))x\(safeRoundedInt(wh)))."
                     ])
+                }
+                if let tx = toXVal, let ty = toYVal {
+                    if tx < wx - tol || ty < wy - tol || tx > wx + ww + tol || ty > wy + wh + tol {
+                        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                            NSLocalizedDescriptionKey: "OUT_OF_WINDOW_BOUNDS: Step \(idx) drag destination (\(safeRoundedInt(tx)),\(safeRoundedInt(ty))) is outside windowId=\(widForInput) bounds."
+                        ])
+                    }
                 }
                 if dMode == "hid" {
                     let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
@@ -1235,8 +1300,8 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     }
                 }
                 let mouseAct: String
-                if action == "scroll" {
-                    mouseAct = "scroll"
+                if action == "scroll" || action == "drag" {
+                    mouseAct = action
                 } else {
                     let rawCa = ((step["clickAction"] as? String) ?? "left_click").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     guard rawCa == "left_click" || rawCa == "double_click" || rawCa == "right_click" else {
@@ -1246,20 +1311,25 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     }
                     mouseAct = rawCa
                 }
-                let deltaY = (step["deltaY"] as? NSNumber)?.int32Value ?? -300
-                let deltaX = (step["deltaX"] as? NSNumber)?.int32Value ?? 0
                 let mods = step["modifiers"] as? [String]
                 _ = try performMouseAction(
                     action: mouseAct,
                     x: x,
                     y: y,
-                    toX: nil,
-                    toY: nil,
+                    toX: toXVal,
+                    toY: toYVal,
                     deltaX: deltaX,
                     deltaY: deltaY,
                     modifiers: mods,
                     deliveryMode: dMode,
-                    targetPid: dMode == "background" ? targetApp.processIdentifier : nil
+                    targetPid: targetApp.processIdentifier,
+                    repeatCount: repeatCount,
+                    intervalMs: intervalMs,
+                    steps: dragSteps,
+                    stepDelayMs: stepDelayMs,
+                    holdStartMs: holdStartMs,
+                    holdEndMs: holdEndMs,
+                    reqKey: reqKey
                 )
                 var entry: [String: Any] = [
                     "index": idx,
@@ -1270,7 +1340,16 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     "deliveryMode": dMode,
                 ]
                 if action == "click" { entry["clickAction"] = mouseAct }
-                if action == "scroll" { entry["deltaY"] = deltaY; entry["deltaX"] = deltaX }
+                if action == "scroll" {
+                    entry["deltaY"] = deltaY
+                    entry["deltaX"] = deltaX
+                    if repeatCount > 1 { entry["repeatCount"] = repeatCount; entry["intervalMs"] = intervalMs }
+                }
+                if action == "drag", let tx = toXVal, let ty = toYVal {
+                    entry["toX"] = safeRoundedInt(tx)
+                    entry["toY"] = safeRoundedInt(ty)
+                    entry["dragSteps"] = dragSteps
+                }
                 if verifyVisual, let bPath = beforeTmp {
                     usleep(160_000)
                     let tmpAfter = NSTemporaryDirectory() + "agy-batch-vdiff-after-\(UUID().uuidString.prefix(8)).jpg"
@@ -1339,7 +1418,7 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
 
             default:
                 throw NSError(domain: "agy.computer-use", code: 49, userInfo: [
-                    NSLocalizedDescriptionKey: "Unknown batch action '\(action)'. Allowed: press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, click, scroll, type_text, key_combo, sleep, extract, loop_until, wait_for, verify."
+                    NSLocalizedDescriptionKey: "Unknown batch action '\(action)'. Allowed: press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, click, scroll, drag, type_text, key_combo, sleep, extract, loop_until, wait_for, verify."
                 ])
             }
         }
@@ -1378,6 +1457,20 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
             if stopOnError { break }
         }
     }
+    } // end executeAllBatchSteps
+
+    if batchNeedsHid {
+        let wrapped = try withFlashHidFocus(
+            targetApp: targetApp,
+            windowId: effectiveWid,
+            restoreFocus: restoreFocus,
+            reqKey: reqKey,
+            body: executeAllBatchSteps
+        )
+        batchFlashMeta = wrapped.meta
+    } else {
+        try executeAllBatchSteps()
+    }
 
     var out: [String: Any] = [
         "ok": failedStepIndex == nil,
@@ -1388,6 +1481,16 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
         "elapsedMs": roundMs((CFAbsoluteTimeGetCurrent() - tBatch0) * 1000.0),
         "results": stepResults,
     ]
+    if let fm = batchFlashMeta {
+        if fm.flashFocused {
+            out["flashFocused"] = true
+            out["focusRestored"] = fm.focusRestored
+            out["cursorRestored"] = fm.cursorRestored
+            if fm.yieldedForUserInputMs > 0 { out["yieldedForUserInputMs"] = fm.yieldedForUserInputMs }
+        } else if fm.focusRestored {
+            out["focusRestored"] = true
+        }
+    }
     if !batchVars.isEmpty { out["vars"] = batchVars }
     if let wid = effectiveWid { out["windowId"] = wid }
     if let fi = failedStepIndex { out["failedStepIndex"] = fi }
@@ -1397,6 +1500,10 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
     var obsImageData: Data? = nil
     var obsImageMime: String? = nil
     if let obs = args["observe"] as? [String: Any], !requestTracker.isCancelled(reqKey) {
+        let obsWaitMs = try parseOptionalBoundedInt(obs, key: "waitMs", min: 0, max: 2000, defaultValue: 0)
+        if obsWaitMs > 0 {
+            try cancellableSleepMs(obsWaitMs, reqKey: reqKey)
+        }
         let obsIncludeTree = try parseOptionalBool(obs, key: "includeTree", defaultValue: true)
         let obsIncludeShot = try parseOptionalBool(obs, key: "includeScreenshot", defaultValue: false)
         let obsGrid = try parseOptionalBool(obs, key: "grid", defaultValue: false)

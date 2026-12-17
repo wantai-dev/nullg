@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { domBatchInjected, domInteractInjected, domSnapshotInjected } from '../../chrome-extension/dom_injected.js';
+import { readLocalClipboardForPaste } from '../../packages/chrome-bridge/narrow_tools.mjs';
 import { createLocalOcrClient } from '../../packages/chrome-bridge/ocr_client.mjs';
 import { REPO_ROOT, connectMaskedWsClient, inlineExtensionBackgroundSource, spawnMcpClient } from './helpers.mjs';
 
@@ -428,6 +429,123 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     assert.equal(batchOk.ok, true, `batchOk failed: ${JSON.stringify(batchOk)}`);
     assert.equal(batchOk.vars?.cardText, 'Public Label', 'Container extract MUST redact nested sensitive OTP element');
     assert.ok(!String(batchOk.vars?.cardText || '').includes('TEST_OTP_123'));
+
+    // 2h. v1.0.2: Zero-hijack background paste_clipboard (text, prevented text, image, file input, documentId & iframe guards)
+    class MockDataTransfer {
+      constructor() {
+        this._map = new Map();
+        this._items = [];
+        this.files = [];
+        this.items = {
+          add: (f) => {
+            this._items.push(f);
+            this.files.push(f);
+          },
+          get length() { return 0; },
+        };
+      }
+      setData(k, v) { this._map.set(k, String(v)); }
+      getData(k) { return this._map.get(k) || ''; }
+    }
+    class MockClipboardEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init.bubbles);
+        this.cancelable = Boolean(init.cancelable);
+        this.composed = Boolean(init.composed);
+        this.clipboardData = init.clipboardData || null;
+        this.defaultPrevented = false;
+      }
+      preventDefault() {
+        if (this.cancelable) this.defaultPrevented = true;
+      }
+    }
+    class MockFile {
+      constructor(parts, name, opts = {}) {
+        this.parts = parts;
+        this.name = name;
+        this.type = opts.type || '';
+      }
+    }
+    iWin.DataTransfer = MockDataTransfer;
+    iWin.ClipboardEvent = MockClipboardEvent;
+    iWin.File = MockFile;
+    iWin.atob = (b64) => Buffer.from(b64, 'base64').toString('binary');
+
+    const pasteInput = makeRealishEl({ tagName: 'INPUT', type: 'text', value: 'pre-' });
+    const pastePrevented = makeRealishEl({ tagName: 'INPUT', type: 'text', value: 'stay' });
+    pastePrevented.addEventListener('paste', (ev) => ev.preventDefault());
+    const pasteFileInput = makeRealishEl({ tagName: 'INPUT', type: 'file', value: '' });
+    const prevQs = iWin.document.querySelector;
+    iWin.document.querySelector = (sel) => {
+      if (sel === '#paste-in') return pasteInput;
+      if (sel === '#paste-prev') return pastePrevented;
+      if (sel === '#paste-file') return pasteFileInput;
+      return prevQs(sel);
+    };
+
+    // Text paste falls back to inserting text when paste event is not prevented, and NEVER echoes secret text
+    const textPasteRes = await iCtx.domInteractInjected({
+      action: 'paste_clipboard',
+      selector: '#paste-in',
+      _clipboardPayload: { kind: 'text', text: 'SECRET_CLIP_VALUE_42', byteLength: 20 },
+    });
+    assert.equal(textPasteRes.ok, true);
+    assert.equal(textPasteRes.pastedKind, 'text');
+    assert.equal(textPasteRes.textLength, 20);
+    assert.equal(pasteInput.value, 'pre-SECRET_CLIP_VALUE_42');
+    assert.ok(!JSON.stringify(textPasteRes).includes('SECRET_CLIP_VALUE_42'), 'paste_clipboard MUST NOT echo raw clipboard text');
+
+    // Prevented text paste respects preventDefault and does NOT double-insert
+    const preventedPasteRes = await iCtx.domInteractInjected({
+      action: 'paste_clipboard',
+      selector: '#paste-prev',
+      _clipboardPayload: { kind: 'text', text: 'SHOULD_NOT_APPEND', byteLength: 17 },
+    });
+    assert.equal(preventedPasteRes.ok, true);
+    assert.equal(preventedPasteRes.defaultPrevented, true);
+    assert.equal(pastePrevented.value, 'stay', 'defaultPrevented paste MUST NOT fall back to mutating value');
+
+    // Image paste decodes base64 into File + dispatches ClipboardEvent('paste') and sets files on <input type="file">
+    const imgPasteRes = await iCtx.domInteractInjected({
+      action: 'paste_clipboard',
+      selector: '#paste-file',
+      _clipboardPayload: {
+        kind: 'image',
+        mimeType: 'image/png',
+        fileName: 'shot.png',
+        base64: Buffer.from([137, 80, 78, 71]).toString('base64'),
+        byteLength: 4,
+      },
+    });
+    assert.equal(imgPasteRes.ok, true);
+    assert.equal(imgPasteRes.pastedKind, 'image');
+    assert.equal(imgPasteRes.byteLength, 4);
+    assert.equal(pasteFileInput.files?.length, 1);
+    assert.equal(pasteFileInput.files[0].name, 'shot.png');
+    assert.ok(pasteFileInput.events.some((e) => e.type === 'paste' && e.clipboardData?.files?.length === 1));
+
+    // Stale documentId & IFRAME activeElement fail closed on targetless paste_clipboard
+    const stalePaste = await iCtx.domInteractInjected({
+      action: 'paste_clipboard',
+      documentId: 'doc_stale',
+      _clipboardPayload: { kind: 'text', text: 'abc', byteLength: 3 },
+    });
+    assert.match(String(stalePaste.error || ''), /STALE_REF/);
+
+    iWin.document.activeElement = iframeEl;
+    const iframePaste = await iCtx.domInteractInjected({
+      action: 'paste_clipboard',
+      _clipboardPayload: { kind: 'text', text: 'abc', byteLength: 3 },
+    });
+    assert.match(String(iframePaste.error || ''), /IFRAME_FOCUS_TARGET_REQUIRED/);
+    iWin.document.activeElement = activeInput;
+
+    // Invalid prefer in readLocalClipboardForPaste fails closed with INVALID_PARAMS
+    assert.throws(
+      () => readLocalClipboardForPaste({ prefer: 'binary' }),
+      /INVALID_PARAMS/
+    );
   }
 
   // ===========================================================================
@@ -437,6 +555,8 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     const bgSrc = inlineExtensionBackgroundSource();
     let detachCalls = 0;
     const sentCdpMethods = [];
+    const windowUpdateCalls = [];
+    const tabUpdateCalls = [];
     let liveVp = { dpr: 2, scrollX: 0, scrollY: 0, width: 1280, height: 800, url: 'https://a.test/', docId: 'doc_1' };
     let resolveHangingEval = null;
     let allFramesCallCount = 0;
@@ -456,7 +576,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
         runtime: {
           id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
           getURL: (p) => `chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/${p}`,
-          getManifest: () => ({ version: '1.0.1' }),
+          getManifest: () => ({ version: '1.0.2' }),
           onStartup: { addListener: () => {} },
           onInstalled: { addListener: () => {} },
           onMessage: { addListener: () => {} },
@@ -470,8 +590,20 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
           onUpdated: { addListener: () => {} },
           query: async () => [],
           get: async (tid) => ({ id: tid, active: false, windowId: 1, width: 1280, height: 800, url: liveVp.url }),
+          update: async (tid, opts) => {
+            tabUpdateCalls.push({ tid, opts });
+            return { id: tid, active: true, windowId: 9, title: 'Tab', url: liveVp.url };
+          },
         },
-        windows: { onFocusChanged: { addListener: () => {} }, onRemoved: { addListener: () => {} }, getAll: async () => [] },
+        windows: {
+          onFocusChanged: { addListener: () => {} },
+          onRemoved: { addListener: () => {} },
+          getAll: async () => [],
+          update: async (wid, opts) => {
+            windowUpdateCalls.push({ wid, opts });
+            return { id: wid, focused: Boolean(opts?.focused) };
+          },
+        },
         scripting: {
           executeScript: async ({ target, args }) => {
             // Viewport probe
@@ -582,6 +714,18 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     );
     const afterMouseCount = sentCdpMethods.filter((m) => m === 'Input.dispatchMouseEvent').length;
     assert.equal(afterMouseCount, beforeMouseCount, 'Rejected expectedState MUST dispatch ZERO mouse events');
+
+    // 3d. v1.0.2: activate_tab defaults to focusWindow:false (zero foreground hijack) and only focuses window when focusWindow:true
+    const silentAct = await bgCtx.__exec('activate_tab', { tabId: 77 });
+    assert.equal(silentAct.focusedWindow, false);
+    assert.equal(tabUpdateCalls.length, 1);
+    assert.equal(windowUpdateCalls.length, 0, 'activate_tab default MUST NOT call chrome.windows.update(focused:true)');
+
+    const loudAct = await bgCtx.__exec('activate_tab', { tabId: 77, focusWindow: true });
+    assert.equal(loudAct.focusedWindow, true);
+    assert.equal(windowUpdateCalls.length, 1);
+    assert.equal(windowUpdateCalls[0].wid, 9);
+    assert.equal(windowUpdateCalls[0].opts?.focused, true);
   }
 
   // ===========================================================================
@@ -873,11 +1017,23 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     try {
       await mcp.request('initialize', { protocolVersion: '2024-11-05' });
 
-      // 6a. desktop_mouse schema exposes new scroll & drag tuning parameters
+      // 6a. desktop_mouse / desktop_keyboard / desktop_ax_batch schemas expose v1.0.1 + v1.0.2 params
       const listed = await mcp.request('tools/list', {});
       const mouseSchema = listed.tools.find((t) => t.name === 'desktop_mouse')?.inputSchema?.properties || {};
-      for (const k of ['repeatCount', 'intervalMs', 'steps', 'stepDelayMs', 'holdStartMs', 'holdEndMs']) {
+      for (const k of ['repeatCount', 'intervalMs', 'steps', 'stepDelayMs', 'holdStartMs', 'holdEndMs', 'observe', 'restoreFocus']) {
         assert.ok(mouseSchema[k], `desktop_mouse schema must expose '${k}'`);
+      }
+      const keySchema = listed.tools.find((t) => t.name === 'desktop_keyboard')?.inputSchema?.properties || {};
+      for (const k of ['observe', 'restoreFocus']) {
+        assert.ok(keySchema[k], `desktop_keyboard schema must expose '${k}'`);
+      }
+      const batchTool = listed.tools.find((t) => t.name === 'desktop_ax_batch')?.inputSchema?.properties || {};
+      assert.ok(batchTool.restoreFocus, 'desktop_ax_batch must expose restoreFocus');
+      assert.ok(batchTool.observe?.properties?.waitMs, 'desktop_ax_batch observe must expose waitMs');
+      const batchStepProps = batchTool.steps?.items?.properties || {};
+      assert.ok((batchStepProps.action?.enum || []).includes('drag'), 'desktop_ax_batch steps must include drag action');
+      for (const k of ['toX', 'toY', 'dragSteps', 'stepDelayMs', 'holdStartMs', 'holdEndMs', 'repeatCount', 'intervalMs']) {
+        assert.ok(batchStepProps[k], `desktop_ax_batch step schema must expose '${k}'`);
       }
 
       // 6b. desktop_ax_tree strict identity validation: empty app -> INVALID_PARAM; bogus windowId -> WINDOW_NOT_FOUND
@@ -968,10 +1124,84 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
       });
       assert.equal(overDragCap.isError, true);
       assert.match(overDragCap.content[0].text, /INVALID_PARAM.*5000ms/);
+
+      // 6h. v1.0.2: desktop_mouse invalid observe rejects with INVALID_PARAM, targeted default deliveryMode is background, and one-step observe returns inline image
+      const badObsType = await mcp.request('tools/call', {
+        name: 'desktop_mouse',
+        arguments: { action: 'move', x: 50, y: 50, observe: 'yes' },
+      });
+      assert.equal(badObsType.isError, true);
+      assert.match(badObsType.content[0].text, /INVALID_PARAM/);
+
+      const badObsWait = await mcp.request('tools/call', {
+        name: 'desktop_mouse',
+        arguments: { action: 'move', x: 50, y: 50, observe: { waitMs: 5000 } },
+      });
+      assert.equal(badObsWait.isError, true);
+      assert.match(badObsWait.content[0].text, /INVALID_PARAM/);
+
+      // Targeted desktop_mouse without deliveryMode MUST default to background (zero foreground hijack)
+      const defaultBgMove = await mcp.request('tools/call', {
+        name: 'desktop_mouse',
+        arguments: { action: 'move', x: 50, y: 50, app: 'Finder' },
+      });
+      assert.ok(!defaultBgMove.isError, `default background move failed: ${defaultBgMove.content[0].text}`);
+      const defaultBgJson = JSON.parse(defaultBgMove.content[0].text);
+      assert.equal(defaultBgJson.deliveryMode, 'background', 'Targeted desktop_mouse without deliveryMode MUST default to background');
+
+      // One-step observe on desktop_mouse returns JSON + inline MCP image block in a single call
+      if (safeWin) {
+        const obsMove = await mcp.request('tools/call', {
+          name: 'desktop_mouse',
+          arguments: {
+            action: 'move',
+            x: 20,
+            y: 20,
+            windowId: safeWin.windowId,
+            observe: { waitMs: 0, grid: true, gridStep: 100 },
+          },
+        });
+        assert.ok(!obsMove.isError, `desktop_mouse observe failed: ${obsMove.content[0].text}`);
+        const obsJson = JSON.parse(obsMove.content[0].text);
+        assert.equal(obsJson.deliveryMode, 'background');
+        assert.equal(obsJson.observation?.screenshot?.grid?.enabled, true, 'observe screenshot must include grid metadata');
+        const imgBlock = (obsMove.content || []).find((c) => c.type === 'image');
+        assert.ok(imgBlock && typeof imgBlock.data === 'string' && imgBlock.data.length > 100, 'desktop_mouse observe MUST attach inline MCP image block');
+      }
+
+      // 6i. v1.0.2: desktop_ax_batch drag step validation (>5000ms cap) + non-AX batch observe.waitMs/grid
+      if (safeWin) {
+        const badBatchDrag = await mcp.request('tools/call', {
+          name: 'desktop_ax_batch',
+          arguments: {
+            windowId: safeWin.windowId,
+            steps: [{ action: 'drag', x: 10, y: 10, toX: 50, toY: 50, dragSteps: 60, stepDelayMs: 100 }],
+          },
+        });
+        assert.ok(!badBatchDrag.isError, `badBatchDrag unexpected top-level error: ${badBatchDrag.content[0].text}`);
+        const badBatchDragPayload = JSON.parse(badBatchDrag.content[0].text);
+        assert.equal(badBatchDragPayload.ok, false);
+        assert.match(String(badBatchDragPayload.results?.[0]?.error || ''), /INVALID_PARAM.*5000ms/);
+
+        const nonAxBatchObs = await mcp.request('tools/call', {
+          name: 'desktop_ax_batch',
+          arguments: {
+            windowId: safeWin.windowId,
+            steps: [{ action: 'sleep', delayMs: 15 }],
+            observe: { includeTree: false, includeScreenshot: true, grid: true, waitMs: 20 },
+          },
+        });
+        assert.ok(!nonAxBatchObs.isError, `nonAxBatchObs failed: ${nonAxBatchObs.content[0].text}`);
+        const nonAxJson = JSON.parse(nonAxBatchObs.content[0].text);
+        assert.equal(nonAxJson.ok, true);
+        assert.equal(nonAxJson.observation?.screenshot?.grid?.enabled, true);
+        const batchImg = (nonAxBatchObs.content || []).find((c) => c.type === 'image');
+        assert.ok(batchImg && typeof batchImg.data === 'string' && batchImg.data.length > 100, 'desktop_ax_batch observe MUST return inline MCP image');
+      }
     } finally {
       mcp.close();
     }
   }
 
-  console.log('  PASS: NullG v1.0.1 hardening suite verified (P0-01..P0-07 & P1-01..P1-08 regressions).');
+  console.log('  PASS: NullG v1.0.1 + v1.0.2 hardening & zero-hijack speedup suite verified.');
 }

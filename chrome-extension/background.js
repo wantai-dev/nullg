@@ -895,10 +895,10 @@ async function executeCommand(action, params) {
     case 'activate_tab': {
       const tabId = Number(params.tabId);
       const tab = await chrome.tabs.update(tabId, { active: true });
-      if (params.focusWindow !== false && tab?.windowId !== undefined) {
+      if (params.focusWindow === true && tab?.windowId !== undefined) {
         await chrome.windows.update(tab.windowId, { focused: true });
       }
-      return { tabId, windowId: tab?.windowId, title: tab?.title || '', url: tab?.url || '' };
+      return { tabId, windowId: tab?.windowId, focusedWindow: params.focusWindow === true, title: tab?.title || '', url: tab?.url || '' };
     }
 
     case 'close_tab': {

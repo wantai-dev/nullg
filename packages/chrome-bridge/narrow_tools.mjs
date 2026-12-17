@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -392,4 +393,166 @@ export function sanitizeDiagnosticsPayload(payload, { includeHeaders = true } = 
     });
   }
   return out;
+}
+
+const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_BYTES = 512 * 1024;
+const EXT_TO_IMAGE_MIME = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+});
+
+/**
+ * Read local system clipboard (image or UTF-8 text) strictly in the background without stealing OS focus.
+ * Any file:// URL on the pasteboard is validated through validateUploadFiles (allowlist + symlink + regular file).
+ */
+export function readLocalClipboardForPaste({
+  prefer = 'auto',
+  maxImageBytes = MAX_CLIPBOARD_IMAGE_BYTES,
+  maxTextBytes = MAX_CLIPBOARD_TEXT_BYTES,
+  allowedDirs,
+} = {}) {
+  const mode = String(prefer || 'auto').trim().toLowerCase();
+  if (!['auto', 'image', 'text'].includes(mode)) {
+    throw new Error(`INVALID_PARAMS: paste_clipboard prefer must be 'auto', 'image', or 'text' (got '${prefer}').`);
+  }
+
+  if (process.platform === 'darwin') {
+    const jxa = `
+      ObjC.import('AppKit');
+      const pb = $.NSPasteboard.generalPasteboard;
+      const prefer = ${JSON.stringify(mode)};
+      const maxImg = ${Math.floor(maxImageBytes)};
+      function out(o) { return JSON.stringify(o); }
+      function tryImage() {
+        const pngData = pb.dataForType($('public.png'));
+        if (pngData && !pngData.isNil() && pngData.length > 0) {
+          if (pngData.length > maxImg) return out({ error: 'CLIPBOARD_TOO_LARGE', byteLength: Number(pngData.length) });
+          return out({ kind: 'image', mimeType: 'image/png', fileName: 'clipboard.png', base64: ObjC.unwrap(pngData.base64EncodedStringWithOptions(0)), byteLength: Number(pngData.length) });
+        }
+        const jpgData = pb.dataForType($('public.jpeg'));
+        if (jpgData && !jpgData.isNil() && jpgData.length > 0) {
+          if (jpgData.length > maxImg) return out({ error: 'CLIPBOARD_TOO_LARGE', byteLength: Number(jpgData.length) });
+          return out({ kind: 'image', mimeType: 'image/jpeg', fileName: 'clipboard.jpg', base64: ObjC.unwrap(jpgData.base64EncodedStringWithOptions(0)), byteLength: Number(jpgData.length) });
+        }
+        const tiffData = pb.dataForType($('public.tiff'));
+        if (tiffData && !tiffData.isNil() && tiffData.length > 0) {
+          const rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+          if (rep && !rep.isNil()) {
+            const conv = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+            if (conv && !conv.isNil() && conv.length > 0) {
+              if (conv.length > maxImg) return out({ error: 'CLIPBOARD_TOO_LARGE', byteLength: Number(conv.length) });
+              return out({ kind: 'image', mimeType: 'image/png', fileName: 'clipboard.png', base64: ObjC.unwrap(conv.base64EncodedStringWithOptions(0)), byteLength: Number(conv.length) });
+            }
+          }
+        }
+        const fileUrlStr = pb.stringForType($('public.file-url'));
+        if (fileUrlStr && !fileUrlStr.isNil()) {
+          const rawUrl = ObjC.unwrap(fileUrlStr);
+          const nsUrl = $.NSURL.URLWithString($(rawUrl));
+          if (nsUrl && !nsUrl.isNil() && nsUrl.isFileURL) {
+            const fpUrl = nsUrl.filePathURL;
+            const resolvedUrl = (fpUrl && !fpUrl.isNil()) ? fpUrl : nsUrl;
+            const p = ObjC.unwrap(resolvedUrl.path);
+            if (p) return out({ kind: 'file_url', filePath: p });
+          }
+        }
+        return null;
+      }
+      function tryText() {
+        const s = pb.stringForType($('public.utf8-plain-text'));
+        if (s && !s.isNil()) {
+          const str = ObjC.unwrap(s);
+          if (str && str.length > 0) return out({ kind: 'text', text: str });
+        }
+        return null;
+      }
+      let res = null;
+      if (prefer === 'image') {
+        res = tryImage();
+      } else if (prefer === 'text') {
+        res = tryText();
+      } else {
+        res = tryImage() || tryText();
+      }
+      res || out({ error: 'CLIPBOARD_EMPTY' });
+    `;
+    let stdout;
+    try {
+      stdout = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], {
+        encoding: 'utf8',
+        timeout: 3000,
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (err) {
+      throw new Error(`CLIPBOARD_READ_FAILED: failed to read macOS pasteboard (${err?.message || err}).`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {
+      throw new Error('CLIPBOARD_READ_FAILED: malformed response from macOS pasteboard helper.');
+    }
+    if (parsed.error === 'CLIPBOARD_TOO_LARGE') {
+      throw new Error(`CLIPBOARD_TOO_LARGE: clipboard image (${parsed.byteLength} bytes) exceeds ${maxImageBytes}-byte limit.`);
+    }
+    if (parsed.error === 'CLIPBOARD_EMPTY' || !parsed.kind) {
+      throw new Error(`CLIPBOARD_EMPTY: system clipboard does not contain ${mode === 'auto' ? 'an image or text' : mode}.`);
+    }
+    if (parsed.kind === 'file_url') {
+      const validated = validateUploadFiles([parsed.filePath], { allowedDirs });
+      const realPath = validated.realPaths[0];
+      const ext = path.extname(realPath).toLowerCase();
+      const mimeType = EXT_TO_IMAGE_MIME[ext];
+      if (!mimeType) {
+        throw new Error(`CLIPBOARD_UNSUPPORTED_FILE: clipboard file "${path.basename(realPath)}" is not a supported image (use chrome_upload_files for arbitrary files).`);
+      }
+      const stat = fs.statSync(realPath);
+      if (stat.size > maxImageBytes) {
+        throw new Error(`CLIPBOARD_TOO_LARGE: clipboard file "${path.basename(realPath)}" (${stat.size} bytes) exceeds ${maxImageBytes}-byte limit.`);
+      }
+      const buf = fs.readFileSync(realPath);
+      return {
+        kind: 'image',
+        mimeType,
+        fileName: path.basename(realPath),
+        base64: buf.toString('base64'),
+        byteLength: buf.length,
+      };
+    }
+    if (parsed.kind === 'text') {
+      const byteLength = Buffer.byteLength(parsed.text, 'utf8');
+      if (byteLength > maxTextBytes) {
+        throw new Error(`CLIPBOARD_TOO_LARGE: clipboard text (${byteLength} bytes) exceeds ${maxTextBytes}-byte limit.`);
+      }
+      return { kind: 'text', text: parsed.text, byteLength };
+    }
+    return parsed;
+  }
+
+  if (mode === 'image') {
+    throw new Error('CLIPBOARD_IMAGE_UNSUPPORTED: background image paste from clipboard is currently supported on macOS; use chrome_upload_files on Linux/Windows.');
+  }
+  const cmds = process.platform === 'win32'
+    ? [['powershell.exe', ['-NoProfile', '-Command', 'Get-Clipboard -Raw']]]
+    : [['wl-paste', ['--no-newline']], ['xclip', ['-o', '-selection', 'clipboard']]];
+  for (const [bin, args] of cmds) {
+    try {
+      const text = execFileSync(bin, args, { encoding: 'utf8', timeout: 2000, maxBuffer: maxTextBytes * 2, stdio: ['ignore', 'pipe', 'ignore'] });
+      if (text && text.length > 0) {
+        const byteLength = Buffer.byteLength(text, 'utf8');
+        if (byteLength > maxTextBytes) {
+          throw new Error(`CLIPBOARD_TOO_LARGE: clipboard text (${byteLength} bytes) exceeds ${maxTextBytes}-byte limit.`);
+        }
+        return { kind: 'text', text, byteLength };
+      }
+    } catch (err) {
+      if (String(err?.message || '').startsWith('CLIPBOARD_TOO_LARGE')) throw err;
+    }
+  }
+  throw new Error('CLIPBOARD_EMPTY: unable to read non-empty text from local clipboard.');
 }

@@ -4,6 +4,191 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+struct DesktopObserveSpec {
+    let waitMs: Int
+    let grid: Bool
+    let gridStep: Int?
+    let zoom: (x1: Double, y1: Double, x2: Double, y2: Double)?
+    let zoomMaxWidth: Int
+    let zoomPadding: Double
+    let format: String
+}
+
+private func parseOptionalDesktopObserve(_ args: [String: Any]) throws -> DesktopObserveSpec? {
+    guard let raw = args["observe"] else { return nil }
+    if raw is NSNull {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: 'observe' must be a boolean or options object."
+        ])
+    }
+    if let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+        if !num.boolValue { return nil }
+        return DesktopObserveSpec(waitMs: 200, grid: false, gridStep: nil, zoom: nil, zoomMaxWidth: 500, zoomPadding: 0.20, format: "jpeg")
+    }
+    guard let obj = raw as? [String: Any] else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: 'observe' must be a boolean or options object."
+        ])
+    }
+    let waitMs = try parseOptionalBoundedInt(obj, key: "waitMs", min: 0, max: 2000, defaultValue: 200)
+    let grid = try parseOptionalBool(obj, key: "grid", defaultValue: false)
+    var gridStep: Int? = nil
+    if obj["gridStep"] != nil {
+        gridStep = try parseOptionalBoundedInt(obj, key: "gridStep", min: 25, max: 400, defaultValue: 50)
+    }
+    var zoomBox: (x1: Double, y1: Double, x2: Double, y2: Double)? = nil
+    if let rawZoom = obj["zoom"] {
+        guard !(rawZoom is NSNull),
+              let zObj = rawZoom as? [String: Any],
+              let x1 = jsonFiniteDouble(zObj["x1"]),
+              let y1 = jsonFiniteDouble(zObj["y1"]),
+              let x2 = jsonFiniteDouble(zObj["x2"]),
+              let y2 = jsonFiniteDouble(zObj["y2"]),
+              x2 > x1, y2 > y1 else {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_ZOOM: observe.zoom must provide finite {x1, y1, x2, y2} with x2 > x1 and y2 > y1."
+            ])
+        }
+        zoomBox = (x1, y1, x2, y2)
+    }
+    let zoomMaxWidth = try parseOptionalBoundedInt(obj, key: "zoomMaxWidth", min: 64, max: 1600, defaultValue: 500)
+    let zoomPadding = max(0.0, min(1.0, jsonFiniteDouble(obj["zoomPadding"]) ?? 0.20))
+    let rawFmt = ((obj["format"] as? String) ?? "jpeg").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard rawFmt == "jpeg" || rawFmt == "png" else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: observe.format must be 'jpeg' or 'png'."
+        ])
+    }
+    return DesktopObserveSpec(
+        waitMs: waitMs,
+        grid: grid,
+        gridStep: gridStep,
+        zoom: zoomBox,
+        zoomMaxWidth: zoomMaxWidth,
+        zoomPadding: zoomPadding,
+        format: rawFmt
+    )
+}
+
+private func buildDesktopObservation(
+    spec: DesktopObserveSpec,
+    windowId: UInt32?,
+    reusedCapture: CapturedImage?,
+    reqKey: String?
+) throws -> (meta: [String: Any], imageData: Data?, mimeType: String?) {
+    if let w = windowId, let info = findWindowBoundsAndPid(windowId: w), info.pid > 0,
+       let owner = NSRunningApplication(processIdentifier: info.pid) {
+        try enforceReadPolicy(bundleId: owner.bundleIdentifier, appName: owner.localizedName)
+    }
+    let needNative = (spec.zoom != nil)
+    let cap: CapturedImage
+    if let existing = reusedCapture, !needNative, spec.format == "jpeg" {
+        cap = existing
+    } else {
+        cap = try captureScreenOrWindow(
+            windowId: windowId,
+            region: nil,
+            outputPath: nil,
+            format: needNative ? "png" : spec.format,
+            resampleToLogical: !needNative,
+            includeEncodedData: !needNative && !spec.grid,
+            reqKey: reqKey
+        )
+    }
+
+    var finalPath = cap.savedPath
+    var finalData = cap.encodedData
+    var finalMime = cap.mimeType
+    var finalBytes = cap.byteLength
+    var finalOriginX = cap.originX
+    var finalOriginY = cap.originY
+    var finalLogicalW = cap.logicalWidthExact
+    var finalLogicalH = cap.logicalHeightExact
+    var zoomMeta: [String: Any]? = nil
+    var gridMeta: [String: Any]? = nil
+
+    if spec.zoom != nil || spec.grid {
+        var workingCG: CGImage
+        if let zb = spec.zoom {
+            let zr = try cropZoomImage(
+                sourcePath: cap.savedPath,
+                baseOriginX: cap.originX,
+                baseOriginY: cap.originY,
+                baseLogicalW: cap.logicalWidthExact,
+                baseLogicalH: cap.logicalHeightExact,
+                x1: zb.x1, y1: zb.y1, x2: zb.x2, y2: zb.y2,
+                paddingRatio: spec.zoomPadding,
+                maxWidthPx: spec.zoomMaxWidth
+            )
+            workingCG = zr.cgImage
+            finalOriginX = zr.originX
+            finalOriginY = zr.originY
+            finalLogicalW = zr.cropLogicalW
+            finalLogicalH = zr.cropLogicalH
+            zoomMeta = [
+                "paddedLocalRect": [
+                    "x": Int(zr.paddedLocalRect.origin.x.rounded()),
+                    "y": Int(zr.paddedLocalRect.origin.y.rounded()),
+                    "width": Int(zr.paddedLocalRect.width.rounded()),
+                    "height": Int(zr.paddedLocalRect.height.rounded()),
+                ],
+                "outputPixels": ["width": zr.outputPixelW, "height": zr.outputPixelH],
+                "scaleToLogical": [
+                    "x": (zr.scaleToLogicalX * 10000).rounded() / 10000,
+                    "y": (zr.scaleToLogicalY * 10000).rounded() / 10000,
+                ],
+            ]
+        } else {
+            guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: cap.savedPath) as CFURL, nil),
+                  let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                throw NSError(domain: "agy.computer-use", code: 26, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to decode screenshot for observe grid post-processing."
+                ])
+            }
+            workingCG = cg
+        }
+        if spec.grid {
+            let gr = overlayCoordinateGrid(
+                on: workingCG,
+                logicalW: finalLogicalW,
+                logicalH: finalLogicalH,
+                labelOffsetX: spec.zoom != nil ? (finalOriginX - cap.originX) : 0,
+                labelOffsetY: spec.zoom != nil ? (finalOriginY - cap.originY) : 0,
+                requestedStep: spec.gridStep
+            )
+            workingCG = gr.image
+            gridMeta = ["enabled": true, "stepPoints": gr.stepPoints]
+        }
+        let encoded = try encodeCGImageData(workingCG, format: spec.format)
+        let ext = spec.format == "png" ? "png" : "jpg"
+        let destURL = screenshotDir.appendingPathComponent("desktop-obs-\(UUID().uuidString.prefix(8)).\(ext)")
+        try encoded.write(to: destURL, options: [.atomic])
+        finalPath = destURL.path
+        finalData = encoded
+        finalMime = spec.format == "png" ? "image/png" : "image/jpeg"
+        finalBytes = encoded.count
+        pruneScreenshots(maxKeep: 3)
+    } else if finalData == nil {
+        if let rawData = try? Data(contentsOf: URL(fileURLWithPath: cap.savedPath)) {
+            finalData = rawData
+            finalBytes = rawData.count
+        }
+    }
+
+    var shotMeta: [String: Any] = [
+        "filePath": finalPath,
+        "mimeType": finalMime,
+        "byteLength": finalBytes,
+        "captureBackend": cap.captureBackend,
+        "imageSizePoints": ["width": safeRoundedInt(finalLogicalW), "height": safeRoundedInt(finalLogicalH)],
+        "screenOriginOffset": ["x": safeRoundedInt(finalOriginX), "y": safeRoundedInt(finalOriginY)],
+        "totalMs": cap.totalMs,
+    ]
+    if let zm = zoomMeta { shotMeta["zoom"] = zm }
+    if let gm = gridMeta { shotMeta["grid"] = gm }
+    return (shotMeta, finalData, finalMime)
+}
+
 func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) throws -> Any {
     try throwIfCancelled(reqKey)
     switch name {
@@ -738,6 +923,8 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         }
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
         let verifyVisualChange = try parseOptionalBool(args, key: "verifyVisualChange", defaultValue: false)
+        let restoreFocus = try parseOptionalBool(args, key: "restoreFocus", defaultValue: true)
+        let obsSpec = try parseOptionalDesktopObserve(args)
         let parsedWid = try parseOptionalWindowId(args)
         let mouseAppName = try parseOptionalAppName(args)
         let delivery = try validateDeliveryTarget(
@@ -746,6 +933,7 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
             windowId: parsedWid,
             appName: mouseAppName
         )
+        // Enforce app-level write policy BEFORE any capture or flash-focus side effects.
         if delivery.mode == "background", let bgApp = delivery.app {
             var bgLabel: String? = nil
             if action != "move" && action != "scroll" && AXIsProcessTrusted() {
@@ -764,25 +952,14 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 confirmSensitive: confirmSensitive,
                 kind: .click
             )
-        } else if action == "scroll" {
-            if let boundApp = delivery.app {
-                try enforceWritePolicy(bundleId: boundApp.bundleIdentifier, appName: boundApp.localizedName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
-            }
-            for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
-                try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
-            }
-        } else if action != "move" {
-            if let boundApp = delivery.app {
-                try enforceWritePolicy(bundleId: boundApp.bundleIdentifier, appName: boundApp.localizedName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
-            }
-            for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
-                try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: hit.label, confirmSensitive: confirmSensitive, kind: .click)
-            }
-            if action == "drag", let tx = toX, let ty = toY {
-                for dstHit in inspectWriteTargetsAtPoint(x: tx, y: ty) {
-                    try enforceWritePolicy(bundleId: dstHit.bundleId, appName: dstHit.appName, targetLabel: dstHit.label, confirmSensitive: confirmSensitive, kind: .click)
-                }
-            }
+        } else if action != "move", let boundApp = delivery.app {
+            try enforceWritePolicy(
+                bundleId: boundApp.bundleIdentifier,
+                appName: boundApp.localizedName,
+                targetLabel: nil,
+                confirmSensitive: confirmSensitive,
+                kind: .click
+            )
         }
         let deltaY = Int32(try parseOptionalBoundedInt(args, key: "deltaY", min: -100_000, max: 100_000, defaultValue: -300))
         let deltaX = Int32(try parseOptionalBoundedInt(args, key: "deltaX", min: -100_000, max: 100_000, defaultValue: 0))
@@ -807,7 +984,7 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         }
 
         var visualWid = parsedWid
-        if verifyVisualChange && visualWid == nil, let bgApp = delivery.app {
+        if (verifyVisualChange || obsSpec != nil) && visualWid == nil, let bgApp = delivery.app {
             let appElem = makeTimedAppElement(pid: bgApp.processIdentifier)
             let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) ?? []
             if wins.count == 1 { visualWid = axWindowId(of: wins[0]) }
@@ -833,19 +1010,71 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 preCaptureSkippedReason = "pre_capture_failed"
             }
         }
-        var res = try performMouseAction(
-            action: action, x: x, y: y, toX: toX, toY: toY,
-            deltaX: deltaX, deltaY: deltaY, modifiers: mods,
-            deliveryMode: delivery.mode, targetPid: delivery.pid,
-            repeatCount: repeatCount, intervalMs: intervalMs,
-            steps: steps, stepDelayMs: stepDelayMs,
-            holdStartMs: holdStartMs, holdEndMs: holdEndMs,
-            reqKey: reqKey
-        )
+
+        var res: [String: Any]
+        if delivery.mode == "hid" {
+            let wrapped = try withFlashHidFocus(
+                targetApp: delivery.app,
+                windowId: parsedWid,
+                restoreFocus: restoreFocus,
+                reqKey: reqKey
+            ) {
+                if action == "scroll" {
+                    for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
+                        try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
+                    }
+                } else if action != "move" {
+                    for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
+                        try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: hit.label, confirmSensitive: confirmSensitive, kind: .click)
+                    }
+                    if action == "drag", let tx = toX, let ty = toY {
+                        for dstHit in inspectWriteTargetsAtPoint(x: tx, y: ty) {
+                            try enforceWritePolicy(bundleId: dstHit.bundleId, appName: dstHit.appName, targetLabel: dstHit.label, confirmSensitive: confirmSensitive, kind: .click)
+                        }
+                    }
+                }
+                return try performMouseAction(
+                    action: action, x: x, y: y, toX: toX, toY: toY,
+                    deltaX: deltaX, deltaY: deltaY, modifiers: mods,
+                    deliveryMode: delivery.mode, targetPid: delivery.pid,
+                    repeatCount: repeatCount, intervalMs: intervalMs,
+                    steps: steps, stepDelayMs: stepDelayMs,
+                    holdStartMs: holdStartMs, holdEndMs: holdEndMs,
+                    reqKey: reqKey
+                )
+            }
+            res = wrapped.value
+            if wrapped.meta.flashFocused {
+                res["flashFocused"] = true
+                res["focusRestored"] = wrapped.meta.focusRestored
+                res["cursorRestored"] = wrapped.meta.cursorRestored
+                if wrapped.meta.yieldedForUserInputMs > 0 {
+                    res["yieldedForUserInputMs"] = wrapped.meta.yieldedForUserInputMs
+                }
+            } else if wrapped.meta.focusRestored {
+                res["focusRestored"] = true
+            }
+        } else {
+            res = try performMouseAction(
+                action: action, x: x, y: y, toX: toX, toY: toY,
+                deltaX: deltaX, deltaY: deltaY, modifiers: mods,
+                deliveryMode: delivery.mode, targetPid: delivery.pid,
+                repeatCount: repeatCount, intervalMs: intervalMs,
+                steps: steps, stepDelayMs: stepDelayMs,
+                holdStartMs: holdStartMs, holdEndMs: holdEndMs,
+                reqKey: reqKey
+            )
+        }
+
+        // Focus is already restored! Wait ONCE for post-action settle (reusing capture for both visualDiff & observe).
+        let settleMs = max(verifyVisualChange ? 160 : 0, obsSpec?.waitMs ?? 0)
+        if settleMs > 0 && (verifyVisualChange || obsSpec != nil) {
+            try cancellableSleepMs(settleMs, reqKey: reqKey)
+        }
+
+        var reusedAfterCap: CapturedImage? = nil
         if verifyVisualChange {
             if let bPath = beforeTmp, let vwid = visualWid {
-                try throwIfCancelled(reqKey)
-                usleep(160_000)
                 try throwIfCancelled(reqKey)
                 var canCaptureAfter = true
                 if let info = findWindowBoundsAndPid(windowId: vwid), info.pid > 0 {
@@ -860,14 +1089,24 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                     res["visualDiffSkipped"] = "window_closed_after_action"
                 }
                 if canCaptureAfter {
-                    let tmpAfter = NSTemporaryDirectory() + "agy-vdiff-after-\(UUID().uuidString.prefix(8)).jpg"
-                    if let capAfter = try? captureScreenOrWindow(windowId: vwid, region: nil, outputPath: tmpAfter, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
-                        afterTmp = capAfter.savedPath
+                    let keepForObserve = (obsSpec != nil && obsSpec!.zoom == nil && obsSpec!.format == "jpeg")
+                    let tmpAfter = keepForObserve ? nil : (NSTemporaryDirectory() + "agy-vdiff-after-\(UUID().uuidString.prefix(8)).jpg")
+                    if let capAfter = try? captureScreenOrWindow(
+                        windowId: vwid,
+                        region: nil,
+                        outputPath: tmpAfter,
+                        format: "jpeg",
+                        resampleToLogical: true,
+                        includeEncodedData: keepForObserve && !(obsSpec?.grid ?? false),
+                        reqKey: reqKey
+                    ) {
+                        if !keepForObserve { afterTmp = capAfter.savedPath }
+                        reusedAfterCap = capAfter
                         if let diff = computeVisualDiff(beforePath: bPath, afterPath: capAfter.savedPath) {
                             res["visualDiff"] = visualDiffDict(diff)
                             if delivery.mode == "background" && !diff.changed && action != "move" {
                                 res["backgroundIgnoredSuspected"] = true
-                                res["hint"] = "No visual change detected after background CGEventPostToPid; target app may ignore background CGEvents. Retry with desktop_ax_press or deliveryMode='hid'."
+                                res["hint"] = "No visual change detected after background CGEventPostToPid; target app may ignore background CGEvents. Retry with desktop_ax_press or deliveryMode='hid' (auto flash-focus & restoreFocus:true)."
                             }
                         } else {
                             res["visualDiffSkipped"] = "visual_diff_compute_failed"
@@ -882,15 +1121,39 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 res["visualDiffSkipped"] = "Pass windowId (or single-window background target) to enable verifyVisualChange."
             }
         }
+
+        if let obs = obsSpec {
+            if visualWid == nil && delivery.app != nil {
+                res["observationSkipped"] = "Pass windowId (or target a single-window app) to enable single-window observe."
+                return res
+            }
+            do {
+                let built = try buildDesktopObservation(
+                    spec: obs,
+                    windowId: visualWid,
+                    reusedCapture: reusedAfterCap,
+                    reqKey: reqKey
+                )
+                res["observation"] = ["screenshot": built.meta]
+                if let imgData = built.imageData, let mime = built.mimeType {
+                    return ToolCallOutput(payload: res, imageData: imgData, imageMimeType: mime)
+                }
+            } catch {
+                res["observationError"] = error.localizedDescription
+            }
+        }
         return res
 
     case "desktop_keyboard":
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        let restoreFocus = try parseOptionalBool(args, key: "restoreFocus", defaultValue: true)
+        let obsSpec = try parseOptionalDesktopObserve(args)
+        let parsedWid = try parseOptionalWindowId(args)
         let keyAppName = try parseOptionalAppName(args)
         let delivery = try validateDeliveryTarget(
             deliveryMode: args["deliveryMode"] as? String,
             pid: try parseOptionalPid(args),
-            windowId: try parseOptionalWindowId(args),
+            windowId: parsedWid,
             appName: keyAppName
         )
         let policyApp = delivery.app ?? NSWorkspace.shared.frontmostApplication
@@ -904,21 +1167,74 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
             confirmSensitive: confirmSensitive,
             kind: .keyboard
         )
-        var actionsDone: [String] = []
-        if let text = args["text"] as? String, !text.isEmpty {
-            try typeUnicodeText(text, deliveryMode: delivery.mode, targetPid: delivery.pid)
-            actionsDone.append("typed(\(text.count) chars)")
-        }
-        if let combo = args["keyCombo"] as? String, !combo.isEmpty {
-            try sendKeyCombo(combo, deliveryMode: delivery.mode, targetPid: delivery.pid)
-            actionsDone.append("keyCombo(\(combo))")
-        }
-        if actionsDone.isEmpty {
+        let rawText = args["text"] as? String
+        let rawCombo = args["keyCombo"] as? String
+        if (rawText == nil || rawText!.isEmpty) && (rawCombo == nil || rawCombo!.isEmpty) {
             throw NSError(domain: "agy.computer-use", code: 44, userInfo: [NSLocalizedDescriptionKey: "Provide either 'text' or 'keyCombo'."])
         }
+
+        var actionsDone: [String] = []
+        var flashMeta: FlashHidResult? = nil
+        let runKeyOps: () throws -> Void = {
+            if let text = rawText, !text.isEmpty {
+                try typeUnicodeText(text, deliveryMode: delivery.mode, targetPid: delivery.pid)
+                actionsDone.append("typed(\(text.count) chars)")
+            }
+            if let combo = rawCombo, !combo.isEmpty {
+                try sendKeyCombo(combo, deliveryMode: delivery.mode, targetPid: delivery.pid)
+                actionsDone.append("keyCombo(\(combo))")
+            }
+        }
+        if delivery.mode == "hid" {
+            let wrapped = try withFlashHidFocus(
+                targetApp: delivery.app,
+                windowId: parsedWid,
+                restoreFocus: restoreFocus,
+                reqKey: reqKey,
+                body: runKeyOps
+            )
+            flashMeta = wrapped.meta
+        } else {
+            try runKeyOps()
+        }
+
         var res: [String: Any] = ["ok": true, "deliveryMode": delivery.mode, "executed": actionsDone]
-        if delivery.mode == "background", let pid = delivery.pid {
+        if let pid = delivery.pid {
             res["pid"] = pid
+        }
+        if let fm = flashMeta {
+            if fm.flashFocused {
+                res["flashFocused"] = true
+                res["focusRestored"] = fm.focusRestored
+                res["cursorRestored"] = fm.cursorRestored
+                if fm.yieldedForUserInputMs > 0 { res["yieldedForUserInputMs"] = fm.yieldedForUserInputMs }
+            } else if fm.focusRestored {
+                res["focusRestored"] = true
+            }
+        }
+        if let obs = obsSpec {
+            var obsWid = parsedWid
+            if obsWid == nil, let boundApp = delivery.app {
+                let appElem = makeTimedAppElement(pid: boundApp.processIdentifier)
+                let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) ?? []
+                if wins.count == 1 { obsWid = axWindowId(of: wins[0]) }
+            }
+            if obsWid == nil && delivery.app != nil {
+                res["observationSkipped"] = "Pass windowId (or target a single-window app) to enable single-window observe."
+                return res
+            }
+            if obs.waitMs > 0 {
+                try cancellableSleepMs(obs.waitMs, reqKey: reqKey)
+            }
+            do {
+                let built = try buildDesktopObservation(spec: obs, windowId: obsWid, reusedCapture: nil, reqKey: reqKey)
+                res["observation"] = ["screenshot": built.meta]
+                if let imgData = built.imageData, let mime = built.mimeType {
+                    return ToolCallOutput(payload: res, imageData: imgData, imageMimeType: mime)
+                }
+            } catch {
+                res["observationError"] = error.localizedDescription
+            }
         }
         return res
 

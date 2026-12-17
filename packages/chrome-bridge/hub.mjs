@@ -29,12 +29,18 @@ import {
   parseOptionalFrameId,
 } from './snapshot_registry.mjs';
 import path from 'node:path';
-import { sanitizeDiagnosticsPayload, sanitizeUrl, stageStrictUploadFiles, validateUploadFiles } from './narrow_tools.mjs';
+import {
+  readLocalClipboardForPaste,
+  sanitizeDiagnosticsPayload,
+  sanitizeUrl,
+  stageStrictUploadFiles,
+  validateUploadFiles,
+} from './narrow_tools.mjs';
 import { createLocalOcrClient } from './ocr_client.mjs';
 import { upgradeToWebSocket } from './ws_server.mjs';
 
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
-const HUB_VERSION = '1.0.1';
+const HUB_VERSION = '1.0.2';
 const HUB_CAPABILITIES = Object.freeze([
   'cancel_batch',
   'reload_extension',
@@ -768,11 +774,20 @@ export function createBridgeHub(options = {}) {
               throw new Error('INVALID_PARAMS: click_point requires finite non-negative numeric x and y.');
             }
           }
+          let clipboardPayload = null;
+          if (interactAction === 'paste_clipboard') {
+            const prefer = params.prefer === undefined ? 'auto' : String(params.prefer);
+            clipboardPayload = readLocalClipboardForPaste({ prefer });
+          }
           const explicitFrameId = parseOptionalFrameId(params.frameId);
           if (params.documentId !== undefined && (typeof params.documentId !== 'string' || params.documentId.trim() === '')) {
             throw new Error(`INVALID_PARAMS: documentId must be a non-empty string, got ${JSON.stringify(params.documentId)}.`);
           }
-          const { observe: _stripInteractObserve, ...cleanInteractParams } = params;
+          const {
+            observe: _stripInteractObserve,
+            _clipboardPayload: _stripInjectedClip,
+            ...cleanInteractParams
+          } = params;
           if (params.ref !== undefined) {
             if (typeof params.ref !== 'string' || params.ref.trim() === '') {
               throw new Error(`INVALID_REF: ref must be a non-empty snapshot-bound string, got ${JSON.stringify(params.ref)}.`);
@@ -787,11 +802,18 @@ export function createBridgeHub(options = {}) {
               ...cleanInteractParams,
               frameId: meta.frameId,
               ...(meta.documentId ? { documentId: meta.documentId } : {}),
+              ...(clipboardPayload ? { _clipboardPayload: clipboardPayload } : {}),
             };
           } else if (explicitFrameId !== null) {
-            forwardParams = { ...cleanInteractParams, frameId: explicitFrameId };
+            forwardParams = {
+              ...cleanInteractParams,
+              frameId: explicitFrameId,
+              ...(clipboardPayload ? { _clipboardPayload: clipboardPayload } : {}),
+            };
           } else {
-            forwardParams = cleanInteractParams;
+            forwardParams = clipboardPayload
+              ? { ...cleanInteractParams, _clipboardPayload: clipboardPayload }
+              : cleanInteractParams;
           }
         } else if (method === 'batch') {
           const batchId = typeof params.batchId === 'string' && params.batchId.trim() ? params.batchId.trim() : '';

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.1",
-  "timestamp": "2026-12-17T18:43:24.884Z",
-  "gitSha": "b0faed9",
+  "version": "1.0.2",
+  "timestamp": "2026-12-17T19:08:21.904Z",
+  "gitSha": "45f4490",
   "gitDirty": false,
   "aneCompilerService": {
     "before": {
@@ -24,30 +24,30 @@
   },
   "binaryIdentity": {
     "computerUseBin": "packages/computer-use/bin/agy-computer-use-mcp",
-    "computerUseSha256": "3e950bcba314",
+    "computerUseSha256": "33cf0c5fb8b9",
     "sameBinaryForBaselineAndProxy": true
   },
   "cuaDriverIncluded": true,
   "baseline": {
     "totalTools": 93,
-    "totalSchemaBytes": 255064,
-    "estSchemaTokens": 63768,
+    "totalSchemaBytes": 259233,
+    "estSchemaTokens": 64809,
     "breakdown": [
       {
         "name": "agy-chrome-bridge",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "tools": 16,
-        "bytes": 24757,
-        "estTokens": 6190,
-        "initMs": 45.1
+        "bytes": 25144,
+        "estTokens": 6286,
+        "initMs": 45.4
       },
       {
         "name": "agy-computer-use",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "tools": 14,
-        "bytes": 18490,
-        "estTokens": 4623,
-        "initMs": 34.3
+        "bytes": 22272,
+        "estTokens": 5568,
+        "initMs": 14.4
       },
       {
         "name": "cua-driver",
@@ -55,16 +55,16 @@
         "tools": 63,
         "bytes": 211817,
         "estTokens": 52955,
-        "initMs": 77
+        "initMs": 59.8
       }
     ]
   },
   "coreProxy": {
-    "version": "1.0.1",
+    "version": "1.0.2",
     "totalTools": 24,
-    "totalSchemaBytes": 38930,
-    "estSchemaTokens": 9733,
-    "initMs": 95.5,
+    "totalSchemaBytes": 42974,
+    "estSchemaTokens": 10744,
+    "initMs": 101,
     "tools": [
       "chrome_list_browsers",
       "chrome_list_tabs",
@@ -94,9 +94,9 @@
   },
   "delta": {
     "toolCountReductionPct": 74.2,
-    "schemaBytesReductionPct": 84.7,
-    "directCallP50Ms": 0.87,
-    "proxyCallP50Ms": 1.13,
-    "proxyOverheadMs": 0.26
+    "schemaBytesReductionPct": 83.4,
+    "directCallP50Ms": 0.94,
+    "proxyCallP50Ms": 1,
+    "proxyOverheadMs": 0.06
   }
 }

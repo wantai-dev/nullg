@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - MCP Tool Definitions (v1.7.0 — 14 compact native macOS tools)
 
-let serverVersion = "1.0.1"
+let serverVersion = "1.0.2"
 
 struct ToolCallOutput {
     let payload: Any
@@ -161,7 +161,7 @@ let mcpTools: [[String: Any]] = [
     ],
     [
         "name": "desktop_ax_batch",
-        "description": "Execute 1–32 ordered AX/OCR/input steps (press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, click, scroll, type_text, key_combo, sleep, extract, loop_until, wait_for, verify) on one window in ONE call. Supports {{var}} interpolation, bounded loop_until (<=20), ifExists, retry, verifyVisualChange, and observe (AX tree + optional gridded screenshot).",
+        "description": "Execute 1–32 ordered AX/OCR/input macro steps (press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, click, scroll, drag, type_text, key_combo, sleep, extract, loop_until, wait_for, verify) on one window in ONE call — ideal for both native/Electron AX apps and non-AX video-stream apps like iPhone Mirroring. Supports atomic flash-HID + automatic focus/cursor restore (restoreFocus:true), {{var}} interpolation, bounded loop_until (<=20), ifExists, retry, verifyVisualChange, and one-step observe (AX tree and/or post-action gridded screenshot with waitMs).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -170,6 +170,7 @@ let mcpTools: [[String: Any]] = [
                 "windowId": ["type": "integer"],
                 "stopOnError": ["type": "boolean", "default": true],
                 "confirmSensitive": ["type": "boolean", "default": false],
+                "restoreFocus": ["type": "boolean", "default": true, "description": "When any step uses deliveryMode='hid', atomically flash-focus target window once, run all steps, and immediately restore previous foreground app & cursor before observe screenshot (default true)."],
                 "steps": [
                     "type": "array",
                     "minItems": 1,
@@ -177,7 +178,7 @@ let mcpTools: [[String: Any]] = [
                     "items": [
                         "type": "object",
                         "properties": [
-                            "action": ["type": "string", "enum": ["press", "open", "show_menu", "select", "set_value", "set_selected_text", "invoke_menu", "ocr_click", "click", "scroll", "type_text", "key_combo", "sleep", "extract", "loop_until", "wait_for", "verify"]],
+                            "action": ["type": "string", "enum": ["press", "open", "show_menu", "select", "set_value", "set_selected_text", "invoke_menu", "ocr_click", "click", "scroll", "drag", "type_text", "key_combo", "sleep", "extract", "loop_until", "wait_for", "verify"]],
                             "ref": ["type": "string"],
                             "title": ["type": "string"],
                             "titles": ["type": "array", "items": ["type": "string"], "maxItems": 16, "description": "Cross-locale alias candidates matched in one AX walk (e.g. ['乘', 'Multiply', '×'])."],
@@ -185,11 +186,19 @@ let mcpTools: [[String: Any]] = [
                             "query": ["type": "string", "description": "Text to match for action='ocr_click' via offline Vision Rev 2 OCR."],
                             "role": ["type": "string"],
                             "exact": ["type": "boolean"],
-                            "x": ["type": "number", "description": "Global logical X inside target window for click/scroll."],
-                            "y": ["type": "number", "description": "Global logical Y inside target window for click/scroll."],
+                            "x": ["type": "number", "description": "Global logical X inside target window for click/scroll/drag."],
+                            "y": ["type": "number", "description": "Global logical Y inside target window for click/scroll/drag."],
+                            "toX": ["type": "number", "description": "Destination global logical X inside target window for action='drag'."],
+                            "toY": ["type": "number", "description": "Destination global logical Y inside target window for action='drag'."],
                             "clickAction": ["type": "string", "enum": ["left_click", "double_click", "right_click"]],
                             "deltaY": ["type": "integer"],
                             "deltaX": ["type": "integer"],
+                            "repeatCount": ["type": "integer", "description": "Scroll pulse count (1..30) for action='scroll'."],
+                            "intervalMs": ["type": "integer", "description": "Interval ms (10..200) between scroll pulses."],
+                            "dragSteps": ["type": "integer", "description": "Interpolation step count (1..60, default 12) for action='drag'."],
+                            "stepDelayMs": ["type": "integer", "description": "Delay ms (5..100, default 12) per drag step."],
+                            "holdStartMs": ["type": "integer", "description": "Hold ms (0..500) after mouseDown for action='drag'."],
+                            "holdEndMs": ["type": "integer", "description": "Hold ms (0..500) before mouseUp for action='drag'."],
                             "modifiers": ["type": "array", "items": ["type": "string"]],
                             "text": ["type": "string", "description": "Unicode text for type_text (supports {{var}})."],
                             "keyCombo": ["type": "string", "description": "Key combo for key_combo (e.g. 'cmd+a', 'enter')."],
@@ -238,6 +247,7 @@ let mcpTools: [[String: Any]] = [
                         "maxDepth": ["type": "integer"],
                         "includeTree": ["type": "boolean", "default": true],
                         "includeScreenshot": ["type": "boolean", "default": false],
+                        "waitMs": ["type": "integer", "default": 0, "description": "Optional settle delay ms (0..2000) after focus restore before capturing observe screenshot/tree."],
                         "grid": ["type": "boolean", "default": false],
                         "gridStep": ["type": "integer"],
                     ],
@@ -305,7 +315,7 @@ let mcpTools: [[String: Any]] = [
     ],
     [
         "name": "desktop_mouse",
-        "description": "Send Quartz mouse events (move, left_click, double_click, right_click, drag, scroll) in global top-left logical points. Supports multi-pulse pixel scrolling (repeatCount/intervalMs) and configurable drag interpolation (steps/stepDelayMs/holdStartMs/holdEndMs, <=5000ms cap). Use deliveryMode:'background' with pid/windowId/app to post via CGEventPostToPid without stealing cursor or focus.",
+        "description": "Send Quartz mouse events (move, left_click, double_click, right_click, drag, scroll) in global top-left logical points. Zero-hijack default: when windowId/pid/app is passed without deliveryMode, defaults to 'background' (CGEventPostToPid). With deliveryMode:'hid' + target, atomically flash-focuses and restores user's previous app & cursor (restoreFocus:true default). Supports multi-pulse scroll, configurable drag, and one-step observe screenshot (reuses verifyVisualChange post-frame to eliminate extra screenshot round-trips).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -323,11 +333,39 @@ let mcpTools: [[String: Any]] = [
                 "holdStartMs": ["type": "integer", "default": 0, "description": "Hold delay after mouseDown before dragging in ms (0..500, default 0)."],
                 "holdEndMs": ["type": "integer", "default": 0, "description": "Hold delay before mouseUp after dragging in ms (0..500, default 0)."],
                 "modifiers": ["type": "array", "items": ["type": "string"]],
-                "deliveryMode": ["type": "string", "enum": ["hid", "background"], "default": "hid"],
-                "pid": ["type": "integer", "description": "Target PID for deliveryMode='background' (or explicit HID target validation)."],
-                "windowId": ["type": "integer", "description": "Target windowId for deliveryMode='background' or verifyVisualChange."],
-                "app": ["type": "string", "description": "Target app for deliveryMode='background' (or explicit HID target validation)."],
+                "deliveryMode": ["type": "string", "enum": ["hid", "background"], "description": "Defaults to 'background' when windowId/pid/app is specified, else 'hid'."],
+                "pid": ["type": "integer", "description": "Target PID (defaults deliveryMode to 'background'; with deliveryMode='hid' enables atomic flash-focus & restore)."],
+                "windowId": ["type": "integer", "description": "Target windowId for background delivery, flash-HID focus, verifyVisualChange, or observe."],
+                "app": ["type": "string", "description": "Target app name/bundleId."],
+                "restoreFocus": ["type": "boolean", "default": true, "description": "For deliveryMode='hid': immediately restore previous foreground app & cursor position after posting events (default true)."],
                 "verifyVisualChange": ["type": "boolean", "default": false, "description": "Compare 64x64 before/after window frames to verify visual response and detect ignored background CGEvents."],
+                "observe": [
+                    "description": "Pass true or options object to capture and return an inline post-action screenshot in the SAME tool call (reuses verifyVisualChange post-frame when possible).",
+                    "oneOf": [
+                        ["type": "boolean"],
+                        [
+                            "type": "object",
+                            "properties": [
+                                "waitMs": ["type": "integer", "default": 200, "description": "Settle wait ms (0..2000, default 200) after action/focus-restore before capturing."],
+                                "grid": ["type": "boolean", "default": false],
+                                "gridStep": ["type": "integer"],
+                                "format": ["type": "string", "enum": ["jpeg", "png"], "default": "jpeg"],
+                                "zoom": [
+                                    "type": "object",
+                                    "properties": [
+                                        "x1": ["type": "number"], "y1": ["type": "number"],
+                                        "x2": ["type": "number"], "y2": ["type": "number"],
+                                    ],
+                                    "required": ["x1", "y1", "x2", "y2"],
+                                    "additionalProperties": false,
+                                ],
+                                "zoomMaxWidth": ["type": "integer", "default": 500],
+                                "zoomPadding": ["type": "number", "default": 0.2],
+                            ],
+                            "additionalProperties": false,
+                        ],
+                    ],
+                ],
                 "confirmSensitive": ["type": "boolean", "default": false],
             ],
             "required": ["action", "x", "y"],
@@ -336,16 +374,44 @@ let mcpTools: [[String: Any]] = [
     ],
     [
         "name": "desktop_keyboard",
-        "description": "Type Unicode text or send macOS key combos (e.g. 'cmd+l', 'enter'). Use deliveryMode:'background' with pid/windowId/app to post via CGEventPostToPid without activating the target.",
+        "description": "Type Unicode text or send macOS key combos (e.g. 'cmd+l', 'enter'). Zero-hijack default: when windowId/pid/app is passed without deliveryMode, defaults to 'background'. With deliveryMode:'hid' + target, atomically flash-focuses and restores previous foreground app (restoreFocus:true). Supports one-step observe screenshot.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "text": ["type": "string"],
                 "keyCombo": ["type": "string"],
-                "deliveryMode": ["type": "string", "enum": ["hid", "background"], "default": "hid"],
+                "deliveryMode": ["type": "string", "enum": ["hid", "background"], "description": "Defaults to 'background' when windowId/pid/app is specified, else 'hid'."],
                 "pid": ["type": "integer"],
                 "windowId": ["type": "integer"],
                 "app": ["type": "string"],
+                "restoreFocus": ["type": "boolean", "default": true, "description": "For deliveryMode='hid': immediately restore previous foreground app after posting events (default true)."],
+                "observe": [
+                    "description": "Pass true or options object to capture and return an inline post-action screenshot in the SAME tool call.",
+                    "oneOf": [
+                        ["type": "boolean"],
+                        [
+                            "type": "object",
+                            "properties": [
+                                "waitMs": ["type": "integer", "default": 200],
+                                "grid": ["type": "boolean", "default": false],
+                                "gridStep": ["type": "integer"],
+                                "format": ["type": "string", "enum": ["jpeg", "png"], "default": "jpeg"],
+                                "zoom": [
+                                    "type": "object",
+                                    "properties": [
+                                        "x1": ["type": "number"], "y1": ["type": "number"],
+                                        "x2": ["type": "number"], "y2": ["type": "number"],
+                                    ],
+                                    "required": ["x1", "y1", "x2", "y2"],
+                                    "additionalProperties": false,
+                                ],
+                                "zoomMaxWidth": ["type": "integer", "default": 500],
+                                "zoomPadding": ["type": "number", "default": 0.2],
+                            ],
+                            "additionalProperties": false,
+                        ],
+                    ],
+                ],
                 "confirmSensitive": ["type": "boolean", "default": false],
             ],
             "additionalProperties": false,

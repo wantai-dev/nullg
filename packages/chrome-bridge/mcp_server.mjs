@@ -12,7 +12,7 @@ import { parseOptionalFrameId } from './snapshot_registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_SCRIPT = path.join(__dirname, 'hub.mjs');
-const SERVER_VERSION = '1.0.1';
+const SERVER_VERSION = '1.0.2';
 
 const OBSERVE_OPTION_SCHEMA = {
   oneOf: [
@@ -118,13 +118,13 @@ const TOOLS = [
   },
   {
     name: 'chrome_activate_tab',
-    description: 'Bring a specific Chrome tab (and optionally its window) to the foreground so the user can visibly inspect it or complete 2FA/login.',
+    description: 'Make a specific Chrome tab active inside its window (zero-hijack default: focusWindow:false does NOT pull Chrome to the macOS foreground; pass focusWindow:true only when the user must visibly inspect 2FA/login).',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'integer', description: 'Target tabId from chrome_list_tabs.' },
         browser: { type: 'string', description: 'Optional browserId/alias when multiple profiles exist.' },
-        focusWindow: { type: 'boolean', description: 'Focus the Chrome window on macOS desktop (default true).', default: true },
+        focusWindow: { type: 'boolean', description: 'Focus the Chrome window on macOS desktop (default false so tab switching does not steal foreground).', default: false },
       },
       required: ['tabId'],
       additionalProperties: false,
@@ -191,7 +191,7 @@ const TOOLS = [
   },
   {
     name: 'chrome_interact',
-    description: 'Perform high-reliability UI interactions (click, fill, press_key, select_option, hover, scroll, wait_for, click_point, or one-step ocr_click for Canvas/image buttons with automatic region crop & DPR alignment) on a real Chrome tab. Supports optional observe to return post-action DOM snapshot in the same call.',
+    description: 'Perform high-reliability UI interactions (click, fill, press_key, select_option, hover, scroll, wait_for, click_point, one-step ocr_click, or zero-hijack background paste_clipboard for pasting system clipboard images/text without focusing Chrome) on a real Chrome tab. Supports optional observe to return post-action DOM snapshot in the same call.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -199,9 +199,10 @@ const TOOLS = [
         browser: { type: 'string', description: 'Optional browserId/alias.' },
         action: {
           type: 'string',
-          enum: ['click', 'fill', 'press_key', 'select_option', 'hover', 'scroll', 'wait_for', 'click_point', 'ocr_click'],
+          enum: ['click', 'fill', 'press_key', 'select_option', 'hover', 'scroll', 'wait_for', 'click_point', 'ocr_click', 'paste_clipboard'],
           description: 'Interaction type.',
         },
+        prefer: { type: 'string', enum: ['auto', 'image', 'text'], default: 'auto', description: 'Clipboard format preference for action="paste_clipboard" (default "auto": prefers image if present, else text).' },
         ref: { type: 'string', description: 'Snapshot-bound element ref from chrome_snapshot (e.g. "@cs_1_ab12:e14" or "@cs_1_ab12:f7:e2" for an iframe). Also scopes ocr_click crop when provided.' },
         frameId: { type: 'integer', minimum: 0, description: 'Optional target Chrome frameId (auto-derived from iframe ref; required only when targeting an iframe by selector).' },
         documentId: { type: 'string', description: 'Optional documentId from chrome_snapshot to enforce strict same-document execution.' },

@@ -38,29 +38,181 @@ func requireAccessibilityForInput() throws {
     }
 }
 
+private let syntheticHidLock = NSLock()
+private var lastSyntheticHidPostTime: CFAbsoluteTime = 0
+
 func dispatchCGEvent(_ ev: CGEvent, deliveryMode: String, targetPid: Int32?) {
     if deliveryMode == "background", let pid = targetPid, pid > 0 {
         ev.postToPid(pid)
     } else {
+        syntheticHidLock.lock()
+        lastSyntheticHidPostTime = CFAbsoluteTimeGetCurrent()
+        syntheticHidLock.unlock()
         ev.post(tap: .cghidEventTap)
     }
 }
 
+struct FlashHidResult {
+    let flashFocused: Bool
+    let focusRestored: Bool
+    let cursorRestored: Bool
+    let yieldedForUserInputMs: Int
+    let previousAppName: String?
+}
+
+private func activateAppWithMacOS27Fallback(_ app: NSRunningApplication, windowId: UInt32? = nil, deadlineSec: Double = 0.45, reqKey: String? = nil) throws -> Bool {
+    guard !app.isTerminated else { return false }
+    if let wid = windowId, AXIsProcessTrusted() {
+        let appElem = makeTimedAppElement(pid: app.processIdentifier)
+        if let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) {
+            for w in wins {
+                if axWindowId(of: w) == wid {
+                    applyAXMessagingTimeout(w)
+                    _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                    break
+                }
+            }
+        }
+    }
+    _ = app.activate(options: [.activateAllWindows])
+    let deadline = CFAbsoluteTimeGetCurrent() + deadlineSec
+    let phase1Limit = min(deadline, CFAbsoluteTimeGetCurrent() + 0.14)
+    while (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) != app.processIdentifier && CFAbsoluteTimeGetCurrent() < phase1Limit {
+        try throwIfCancelled(reqKey)
+        usleep(20_000)
+    }
+    if (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) == app.processIdentifier {
+        return true
+    }
+    if !app.isTerminated, let bundleURL = app.bundleURL, CFAbsoluteTimeGetCurrent() < deadline {
+        let sem = DispatchSemaphore(value: 0)
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        cfg.createsNewApplicationInstance = false
+        cfg.hides = false
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
+            sem.signal()
+        }
+        let rem = max(0.05, min(0.28, deadline - CFAbsoluteTimeGetCurrent()))
+        _ = sem.wait(timeout: .now() + rem)
+        while (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) != app.processIdentifier && CFAbsoluteTimeGetCurrent() < deadline {
+            try throwIfCancelled(reqKey)
+            usleep(20_000)
+        }
+    }
+    return (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) == app.processIdentifier
+}
+
+private func yieldBrieflyForHumanInput(reqKey: String?) throws -> Int {
+    syntheticHidLock.lock()
+    let sinceSynthetic = CFAbsoluteTimeGetCurrent() - lastSyntheticHidPostTime
+    syntheticHidLock.unlock()
+    if sinceSynthetic <= 0.35 {
+        return 0
+    }
+    let start = CFAbsoluteTimeGetCurrent()
+    let maxWait = 0.45
+    while CFAbsoluteTimeGetCurrent() - start < maxWait {
+        let idleKey = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let idleMove = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+        let idleClick = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
+        let idleScroll = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .scrollWheel)
+        let idle = min(min(idleKey, idleMove), min(idleClick, idleScroll))
+        if !idle.isFinite || idle >= 0.30 {
+            break
+        }
+        try throwIfCancelled(reqKey)
+        usleep(50_000)
+    }
+    return Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())
+}
+
+func withFlashHidFocus<T>(
+    targetApp: NSRunningApplication?,
+    windowId: UInt32?,
+    restoreFocus: Bool,
+    reqKey: String?,
+    body: () throws -> T
+) throws -> (value: T, meta: FlashHidResult) {
+    let prevFront = NSWorkspace.shared.frontmostApplication
+    let prevCursor = CGEvent(source: nil)?.location
+    var flashFocused = false
+    var yieldedMs = 0
+    var focusRestored = false
+    var cursorRestored = false
+
+    if let target = targetApp, prevFront?.processIdentifier != target.processIdentifier {
+        yieldedMs = try yieldBrieflyForHumanInput(reqKey: reqKey)
+        let ok = try activateAppWithMacOS27Fallback(target, windowId: windowId, deadlineSec: 0.45, reqKey: reqKey)
+        if !ok {
+            if restoreFocus, let pf = prevFront, !pf.isTerminated {
+                _ = try? activateAppWithMacOS27Fallback(pf, windowId: nil, deadlineSec: 0.25, reqKey: nil)
+            }
+            let curFront = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: failed to flash-focus target app '\(target.localizedName ?? "")' (pid=\(target.processIdentifier), frontmost pid=\(curFront))."
+            ])
+        }
+        flashFocused = true
+        try cancellableSleepMs(35, reqKey: reqKey)
+    }
+
+    func restoreIfNeeded() {
+        guard restoreFocus else { return }
+        if flashFocused {
+            usleep(35_000)
+        }
+        if let loc = prevCursor, flashFocused {
+            if CGWarpMouseCursorPosition(loc) == .success {
+                cursorRestored = true
+            }
+        }
+        if let pf = prevFront, !pf.isTerminated {
+            let curPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            if curPid != pf.processIdentifier {
+                let ok = (try? activateAppWithMacOS27Fallback(pf, windowId: nil, deadlineSec: 0.30, reqKey: nil)) ?? false
+                focusRestored = ok
+            }
+        }
+    }
+
+    do {
+        let value = try body()
+        restoreIfNeeded()
+        return (
+            value,
+            FlashHidResult(
+                flashFocused: flashFocused,
+                focusRestored: focusRestored,
+                cursorRestored: cursorRestored,
+                yieldedForUserInputMs: yieldedMs,
+                previousAppName: flashFocused ? prevFront?.localizedName : nil
+            )
+        )
+    } catch {
+        restoreIfNeeded()
+        throw error
+    }
+}
+
 func validateDeliveryTarget(deliveryMode rawMode: String?, pid: Int32?, windowId: UInt32?, appName: String?) throws -> (mode: String, pid: Int32?, app: NSRunningApplication?) {
-    let mode = (rawMode ?? "hid").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let hasExplicitTarget = (pid != nil || windowId != nil || appName != nil)
+    // Zero-hijack default: when caller specifies a target (windowId/pid/app) without explicit deliveryMode, default to 'background'.
+    let defaultMode = hasExplicitTarget ? "background" : "hid"
+    let mode = (rawMode ?? defaultMode).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard mode == "hid" || mode == "background" else {
         throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
             NSLocalizedDescriptionKey: "INVALID_PARAM: deliveryMode must be 'hid' or 'background' (got '\(mode)')."
         ])
     }
     if mode == "hid" {
-        if pid != nil || appName != nil {
+        if hasExplicitTarget {
             let resolved = try resolveRunningAppStrict(
                 appName: appName,
                 pid: pid,
                 windowId: windowId,
                 allowFrontmostFallback: false,
-                requireKnownBundleIdForWindow: false
+                requireKnownBundleIdForWindow: windowId != nil
             )
             return ("hid", resolved.processIdentifier, resolved)
         }
@@ -81,7 +233,7 @@ private func makeIsolatedEventSource() -> CGEventSource? {
     return CGEventSource(stateID: .privateState)
 }
 
-private func cancellableSleepMs(_ totalMs: Int, reqKey: String?) throws {
+func cancellableSleepMs(_ totalMs: Int, reqKey: String?) throws {
     guard totalMs > 0 else { return }
     var remaining = totalMs
     while remaining > 0 {

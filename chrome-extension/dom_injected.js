@@ -831,6 +831,153 @@ export async function domInteractInjected(params) {
     };
   }
 
+  if (action === 'paste_clipboard') {
+    const clip = params._clipboardPayload;
+    if (!clip || typeof clip !== 'object' || (clip.kind !== 'image' && clip.kind !== 'text')) {
+      return { error: 'CLIPBOARD_EMPTY: no clipboard payload provided for paste_clipboard.' };
+    }
+    const hasExplicitTarget = params.ref !== undefined || params.selector !== undefined;
+    let targetEl = null;
+    if (hasExplicitTarget) {
+      const resolvedPaste = resolveTarget();
+      if (resolvedPaste.error) return { error: resolvedPaste.error };
+      targetEl = resolvedPaste.el;
+      if (!targetEl) {
+        return { error: `Element not found for ${params.ref ? `ref="${params.ref}"` : `selector="${params.selector}"`}. Call chrome_snapshot to refresh refs.` };
+      }
+      targetEl.scrollIntoView?.({ block: 'center', inline: 'center', behavior: 'instant' });
+      targetEl.focus?.({ preventScroll: true });
+    } else {
+      if (params.documentId && (window.__agySnapState?.docId || '') !== String(params.documentId)) {
+        return { error: `STALE_REF: paste_clipboard bound to document "${params.documentId}" (current: "${window.__agySnapState?.docId || 'none'}"). Call chrome_snapshot again.` };
+      }
+      const active = document.activeElement;
+      if (active && String(active.tagName || '').toUpperCase() === 'IFRAME') {
+        return { error: 'IFRAME_FOCUS_TARGET_REQUIRED: document.activeElement is an <iframe>; pass explicit frameId/ref/selector to paste inside the iframe.' };
+      }
+      targetEl = (active && active !== document.documentElement)
+        ? active
+        : (document.body || document.documentElement);
+      if (!targetEl) {
+        return { error: 'TARGET_UNAVAILABLE: no active element or document body available for paste_clipboard.' };
+      }
+    }
+    const targetTag = String(targetEl.tagName || '').toLowerCase();
+    const targetMode = hasExplicitTarget ? 'explicit' : 'active_element';
+
+    if (clip.kind === 'image') {
+      const b64 = String(clip.base64 || '');
+      const mimeType = String(clip.mimeType || 'image/png');
+      const fileName = String(clip.fileName || 'clipboard.png');
+      const binStr = typeof atob === 'function' ? atob(b64) : '';
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i += 1) bytes[i] = binStr.charCodeAt(i);
+      const dt = new DataTransfer();
+      if (typeof File === 'function' && dt.items && typeof dt.items.add === 'function') {
+        dt.items.add(new File([bytes], fileName, { type: mimeType }));
+      }
+      let defaultPrevented = false;
+      if (targetTag === 'input' && String(targetEl.getAttribute?.('type') || targetEl.type || '').toLowerCase() === 'file') {
+        try {
+          targetEl.files = dt.files;
+          targetEl.dispatchEvent(new Event('input', { bubbles: true }));
+          targetEl.dispatchEvent(new Event('change', { bubbles: true }));
+        } catch {
+          // Fall through to ClipboardEvent paste
+        }
+      }
+      try {
+        const pasteEv = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          clipboardData: dt,
+        });
+        if (!pasteEv.clipboardData) {
+          try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch { /* ignore */ }
+        }
+        defaultPrevented = !targetEl.dispatchEvent(pasteEv);
+      } catch {
+        // Ignore in minimal stubs lacking ClipboardEvent
+      }
+      return {
+        ok: true,
+        action,
+        pastedKind: 'image',
+        mimeType,
+        fileName,
+        byteLength: bytes.length,
+        targetTag,
+        targetMode,
+        defaultPrevented,
+      };
+    }
+
+    const text = String(clip.text || '');
+    let defaultPrevented = false;
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEv = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clipboardData: dt,
+      });
+      if (!pasteEv.clipboardData) {
+        try { Object.defineProperty(pasteEv, 'clipboardData', { value: dt }); } catch { /* ignore */ }
+      }
+      defaultPrevented = !targetEl.dispatchEvent(pasteEv);
+    } catch {
+      // Fall through to fallback insertion below
+    }
+    if (!defaultPrevented) {
+      const isHtmlInput = typeof HTMLInputElement !== 'undefined' && targetEl instanceof HTMLInputElement;
+      const isHtmlTextarea = typeof HTMLTextAreaElement !== 'undefined' && targetEl instanceof HTMLTextAreaElement;
+      const isTextControl = isHtmlInput || isHtmlTextarea || targetTag === 'input' || targetTag === 'textarea';
+      if (isTextControl) {
+        const proto = isHtmlTextarea
+          ? HTMLTextAreaElement.prototype
+          : (isHtmlInput ? HTMLInputElement.prototype : null);
+        const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+        const cur = String(targetEl.value || '');
+        const start = typeof targetEl.selectionStart === 'number' ? targetEl.selectionStart : cur.length;
+        const end = typeof targetEl.selectionEnd === 'number' ? targetEl.selectionEnd : cur.length;
+        const nextVal = `${cur.slice(0, start)}${text}${cur.slice(end)}`;
+        if (nativeSetter) nativeSetter.call(targetEl, nextVal);
+        else targetEl.value = nextVal;
+        const inputEv = typeof InputEvent === 'function'
+          ? new InputEvent('input', { bubbles: true, data: text, inputType: 'insertFromPaste' })
+          : new Event('input', { bubbles: true });
+        targetEl.dispatchEvent(inputEv);
+        targetEl.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (targetEl.isContentEditable) {
+        let inserted = false;
+        try {
+          inserted = Boolean(document.execCommand?.('insertText', false, text));
+        } catch {
+          inserted = false;
+        }
+        if (!inserted) {
+          targetEl.textContent = `${targetEl.textContent || ''}${text}`;
+          const inputEv = typeof InputEvent === 'function'
+            ? new InputEvent('input', { bubbles: true, data: text, inputType: 'insertFromPaste' })
+            : new Event('input', { bubbles: true });
+          targetEl.dispatchEvent(inputEv);
+        }
+      }
+    }
+    return {
+      ok: true,
+      action,
+      pastedKind: 'text',
+      textLength: text.length,
+      targetTag,
+      targetMode,
+      defaultPrevented,
+    };
+  }
+
   if (params.ref === undefined && params.selector === undefined) {
     return { error: `INVALID_PARAMS: action "${action}" requires either "ref" or "selector".` };
   }
