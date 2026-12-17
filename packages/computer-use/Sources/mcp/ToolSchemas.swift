@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - MCP Tool Definitions (v1.7.0 — 14 compact native macOS tools)
 
-let serverVersion = "1.0.2"
+let serverVersion = "1.0.3"
 
 struct ToolCallOutput {
     let payload: Any

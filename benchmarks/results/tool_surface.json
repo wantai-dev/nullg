@@ -1,7 +1,7 @@
 {
-  "version": "1.0.2",
-  "timestamp": "2026-12-17T19:08:21.904Z",
-  "gitSha": "45f4490",
+  "version": "1.0.3",
+  "timestamp": "2026-12-17T19:35:58.552Z",
+  "gitSha": "d967aa5",
   "gitDirty": false,
   "aneCompilerService": {
     "before": {
@@ -24,30 +24,30 @@
   },
   "binaryIdentity": {
     "computerUseBin": "packages/computer-use/bin/agy-computer-use-mcp",
-    "computerUseSha256": "33cf0c5fb8b9",
+    "computerUseSha256": "555c2b6e7cc4",
     "sameBinaryForBaselineAndProxy": true
   },
   "cuaDriverIncluded": true,
   "baseline": {
     "totalTools": 93,
-    "totalSchemaBytes": 259233,
-    "estSchemaTokens": 64809,
+    "totalSchemaBytes": 259720,
+    "estSchemaTokens": 64931,
     "breakdown": [
       {
         "name": "agy-chrome-bridge",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "tools": 16,
-        "bytes": 25144,
-        "estTokens": 6286,
-        "initMs": 45.4
+        "bytes": 25631,
+        "estTokens": 6408,
+        "initMs": 37.8
       },
       {
         "name": "agy-computer-use",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "tools": 14,
         "bytes": 22272,
         "estTokens": 5568,
-        "initMs": 14.4
+        "initMs": 8.1
       },
       {
         "name": "cua-driver",
@@ -55,16 +55,16 @@
         "tools": 63,
         "bytes": 211817,
         "estTokens": 52955,
-        "initMs": 59.8
+        "initMs": 52.4
       }
     ]
   },
   "coreProxy": {
-    "version": "1.0.2",
+    "version": "1.0.3",
     "totalTools": 24,
-    "totalSchemaBytes": 42974,
-    "estSchemaTokens": 10744,
-    "initMs": 101,
+    "totalSchemaBytes": 43288,
+    "estSchemaTokens": 10822,
+    "initMs": 106.1,
     "tools": [
       "chrome_list_browsers",
       "chrome_list_tabs",
@@ -94,9 +94,9 @@
   },
   "delta": {
     "toolCountReductionPct": 74.2,
-    "schemaBytesReductionPct": 83.4,
-    "directCallP50Ms": 0.94,
-    "proxyCallP50Ms": 1,
-    "proxyOverheadMs": 0.06
+    "schemaBytesReductionPct": 83.3,
+    "directCallP50Ms": 1.2,
+    "proxyCallP50Ms": 1.37,
+    "proxyOverheadMs": 0.17
   }
 }

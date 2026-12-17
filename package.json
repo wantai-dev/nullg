@@ -1,6 +1,6 @@
 {
   "name": "nullg",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -38,6 +38,7 @@
     "race:server": "node ./benchmarks/e2e_race/server.mjs",
     "build:cws": "node ./scripts/build_cws_package.mjs",
     "register-native-host": "node ./scripts/register_native_host.mjs",
-    "export:oss": "node ./scripts/export_oss_snapshot.mjs"
+    "export:oss": "node ./scripts/export_oss_snapshot.mjs",
+    "audit:telemetry": "node ./scripts/daily_telemetry_audit.mjs"
   }
 }

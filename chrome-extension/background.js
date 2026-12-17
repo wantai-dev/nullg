@@ -895,10 +895,23 @@ async function executeCommand(action, params) {
     case 'activate_tab': {
       const tabId = Number(params.tabId);
       const tab = await chrome.tabs.update(tabId, { active: true });
-      if (params.focusWindow === true && tab?.windowId !== undefined) {
+      const focusedWindow = params.focusWindow === true;
+      if (focusedWindow && tab?.windowId !== undefined) {
         await chrome.windows.update(tab.windowId, { focused: true });
       }
-      return { tabId, windowId: tab?.windowId, focusedWindow: params.focusWindow === true, title: tab?.title || '', url: tab?.url || '' };
+      return {
+        tabId,
+        windowId: tab?.windowId,
+        focusedWindow,
+        title: tab?.title || '',
+        url: tab?.url || '',
+        ...(focusedWindow
+          ? {
+            foregroundWarning:
+              'focusWindow:true pulled Chrome to the macOS foreground. Omit focusWindow (defaults to false) unless handing off to the user for manual login/2FA/CAPTCHA; chrome_interact, chrome_snapshot, chrome_batch, and chrome_eval all run in the background.',
+          }
+          : {}),
+      };
     }
 
     case 'close_tab': {
@@ -1461,6 +1474,61 @@ async function executeCommand(action, params) {
           };
         });
       } catch (err) {
+        if (!evalDispatched
+            && !STORE_BUILD
+            && ALLOW_ARBITRARY_EVAL
+            && isOtherExtensionDebuggerBlockError(err)
+            && typeof BRIDGE_CONFIG.localEvalMainWorldFn === 'function'
+            && typeof chrome.scripting?.executeScript === 'function') {
+          evalDispatched = true;
+          const fallbackPromise = Promise.resolve(chrome.scripting.executeScript({
+            target: { tabId, frameIds: [0] },
+            world: 'MAIN',
+            func: BRIDGE_CONFIG.localEvalMainWorldFn,
+            args: [expression, evalTimeoutMs],
+          }));
+          const trackedFallback = fallbackPromise.finally(() => {
+            if (activeEvalByTab.get(tabId)?.token === evalToken) {
+              activeEvalByTab.delete(tabId);
+            }
+          });
+          trackedFallback.catch(() => {});
+
+          const raced = await raceWithTimeout(trackedFallback, evalTimeoutMs + 500);
+          if (raced.status === 'timeout') {
+            throw new Error(
+              `EVAL_TIMEOUT: chrome_eval scripting fallback timed out after ${evalTimeoutMs}ms on tab ${tabId} (executionState="unknown", retrySafe=false).`
+            );
+          }
+          if (raced.status === 'rejected') {
+            throw raced.reason;
+          }
+          const fbRes = raced.value?.[0]?.result;
+          if (!fbRes || typeof fbRes !== 'object') {
+            throw wrapOtherExtensionDebuggerBlockError(err, 'eval');
+          }
+          if (fbRes.cspBlocked) {
+            const wrapped = wrapOtherExtensionDebuggerBlockError(err, 'eval');
+            throw new Error(
+              `${wrapped.message} (MAIN-world chrome.scripting fallback was also blocked by page CSP: ${fbRes.error || 'unsafe-eval blocked'})`
+            );
+          }
+          if (fbRes.timedOut) {
+            throw new Error(
+              `EVAL_TIMEOUT: chrome_eval scripting fallback exceeded ${evalTimeoutMs}ms on tab ${tabId} (executionState="unknown", retrySafe=false).`
+            );
+          }
+          if (!fbRes.ok) {
+            throw new Error(fbRes.error || 'Evaluation threw an exception');
+          }
+          return {
+            tabId,
+            value: fbRes.value !== undefined ? fbRes.value : null,
+            type: fbRes.type || 'undefined',
+            executionBackend: 'scripting_main_fallback',
+            warning: 'chrome.debugger attach was blocked by another extension iframe; evaluated in MAIN world via chrome.scripting fallback.',
+          };
+        }
         if (!evalDispatched && activeEvalByTab.get(tabId)?.token === evalToken) {
           activeEvalByTab.delete(tabId);
         }

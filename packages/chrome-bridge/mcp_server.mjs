@@ -12,7 +12,7 @@ import { parseOptionalFrameId } from './snapshot_registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_SCRIPT = path.join(__dirname, 'hub.mjs');
-const SERVER_VERSION = '1.0.2';
+const SERVER_VERSION = '1.0.3';
 
 const OBSERVE_OPTION_SCHEMA = {
   oneOf: [
@@ -107,7 +107,7 @@ const TOOLS = [
         browser: { type: 'string', description: 'Target Chrome profile (browserId, alias, or email). Required when multiple Chrome profiles are connected.' },
         reuseExisting: { type: 'boolean', description: 'If true (default), claim an already-open tab whose URL starts with url instead of opening a duplicate tab.', default: true },
         active: { type: 'boolean', description: 'If true (default), make the tab active in its Chrome window.', default: true },
-        focusWindow: { type: 'boolean', description: 'If true, also focus the Chrome window on screen.', default: false },
+        focusWindow: { type: 'boolean', description: 'NEVER set true before chrome_interact/click/fill/snapshot/eval — NullG operates unfocused Chrome windows in the background. Set true ONLY when handing control to the user for manual login/2FA/CAPTCHA (default false).', default: false },
         isolated: { type: 'boolean', description: 'Open in a managed isolated window separate from main browsing tabs (default false).', default: false },
         incognito: { type: 'boolean', description: 'Open in an incognito isolated window (implies isolated:true; requires "Allow in incognito" enabled on extension).', default: false },
         observe: OBSERVE_OPTION_SCHEMA,
@@ -118,13 +118,13 @@ const TOOLS = [
   },
   {
     name: 'chrome_activate_tab',
-    description: 'Make a specific Chrome tab active inside its window (zero-hijack default: focusWindow:false does NOT pull Chrome to the macOS foreground; pass focusWindow:true only when the user must visibly inspect 2FA/login).',
+    description: 'Make a specific Chrome tab active inside its window without stealing macOS foreground (focusWindow defaults to false). NEVER pass focusWindow:true before chrome_interact/click/fill/snapshot/eval — NullG operates unfocused Chrome windows in the background. Pass focusWindow:true ONLY when handing control to the user for manual login/2FA/CAPTCHA.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'integer', description: 'Target tabId from chrome_list_tabs.' },
         browser: { type: 'string', description: 'Optional browserId/alias when multiple profiles exist.' },
-        focusWindow: { type: 'boolean', description: 'Focus the Chrome window on macOS desktop (default false so tab switching does not steal foreground).', default: false },
+        focusWindow: { type: 'boolean', description: 'Pull Chrome window to macOS foreground (default false). NEVER set true for normal automation; use ONLY for manual user 2FA/login handoff.', default: false },
       },
       required: ['tabId'],
       additionalProperties: false,
@@ -234,7 +234,7 @@ const TOOLS = [
   },
   {
     name: 'chrome_batch',
-    description: 'Execute 1–32 sequential DOM steps (click, fill, select_option, press_key, hover, scroll, wait_for, extract, if_text, loop_until) in ONE MCP call. Supports {{var}} interpolation from extract, bounded loop_until (<=20), ifExists, retry, and iframe refs.',
+    description: 'Execute 1–32 sequential DOM steps (click, fill, select_option, press_key, hover, scroll, wait_for, sleep, extract, if_text, loop_until) in ONE MCP call. Supports {{var}} interpolation from extract, bounded loop_until (<=20), ifExists, retry, and iframe refs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -250,11 +250,12 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
-              action: { type: 'string', enum: ['click', 'fill', 'press_key', 'select_option', 'hover', 'scroll', 'wait_for', 'extract', 'if_text', 'loop_until'] },
+              action: { type: 'string', enum: ['click', 'fill', 'press_key', 'select_option', 'hover', 'scroll', 'wait_for', 'sleep', 'extract', 'if_text', 'loop_until'] },
               ref: { type: 'string', description: 'Snapshot-bound ref "@<snapshotId>:e<N>" from chrome_snapshot.' },
               selector: { type: 'string', description: 'CSS selector alternative to ref.' },
               documentId: { type: 'string', description: 'Optional documentId override.' },
               value: { type: 'string', description: 'Text value (supports {{var}} interpolation from prior extract).' },
+              ms: { type: 'integer', minimum: 1, maximum: 10000, description: 'Delay in ms for action="sleep" (1..10000; alias: delayMs).' },
               saveAs: { type: 'string', description: 'Variable name [A-Za-z0-9_]+ for action="extract".' },
               attr: { type: 'string', description: 'Optional attribute name to read for action="extract".' },
               contains: { type: 'string', description: 'Substring to test for action="if_text".' },

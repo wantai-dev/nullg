@@ -40,7 +40,7 @@ import { createLocalOcrClient } from './ocr_client.mjs';
 import { upgradeToWebSocket } from './ws_server.mjs';
 
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
-const HUB_VERSION = '1.0.2';
+const HUB_VERSION = '1.0.3';
 const HUB_CAPABILITIES = Object.freeze([
   'cancel_batch',
   'reload_extension',
@@ -454,11 +454,21 @@ export function createBridgeHub(options = {}) {
           allowAutoSelect: browsers.size === 1,
         });
         assertBrowserNotReloading(entry.browserId);
-        const { observe: observeOpt, ...extOpenParams } = params;
+        const { observe: observeOpt, ...rawOpenParams } = params;
+        const blockWindowFocus = readCompatEnv('NULLG_BLOCK_WINDOW_FOCUS', 'AGY_BLOCK_WINDOW_FOCUS') === '1';
+        const openFocusSuppressed = blockWindowFocus && rawOpenParams.focusWindow === true;
+        const extOpenParams = openFocusSuppressed
+          ? { ...rawOpenParams, focusWindow: false }
+          : rawOpenParams;
         const res = await callExtension(entry, 'open_tab', extOpenParams, 20000, { signal: rpcSignal });
         if (Array.isArray(res?.tabs)) entry.tabs = res.tabs;
         const openedTabId = Number.isInteger(res?.tabId) ? res.tabId : res?.tab?.id;
-        const out = { browserId: entry.browserId, alias: getOwnProfileAlias(aliases, entry.browserId) || null, ...res };
+        const out = {
+          browserId: entry.browserId,
+          alias: getOwnProfileAlias(aliases, entry.browserId) || null,
+          ...res,
+          ...(openFocusSuppressed ? { focusWindowSuppressed: true } : {}),
+        };
         if (observeOpt && Number.isInteger(openedTabId)) {
           await attachOptionalObservation(out, {
             entry,
@@ -507,6 +517,14 @@ export function createBridgeHub(options = {}) {
         let timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
           ? Math.min(rawTimeout + 5000, 600_000)
           : 35000;
+        let activateFocusSuppressed = false;
+        if (method === 'activate_tab') {
+          const blockWindowFocus = readCompatEnv('NULLG_BLOCK_WINDOW_FOCUS', 'AGY_BLOCK_WINDOW_FOCUS') === '1';
+          if (blockWindowFocus && params.focusWindow === true) {
+            activateFocusSuppressed = true;
+            forwardParams = { ...params, focusWindow: false };
+          }
+        }
         if (method === 'eval') {
           let evalTimeoutMs = 20000;
           if (params.timeoutMs !== undefined) {
@@ -824,6 +842,9 @@ export function createBridgeHub(options = {}) {
             throw new Error('CANCELLED: chrome_batch was cancelled before extension dispatch.');
           }
           if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > 32) {
+            if (Array.isArray(params.actions)) {
+              throw new Error('INVALID_PARAMS: chrome_batch expects "steps" (not "actions") — pass a non-empty steps array (1..32).');
+            }
             throw new Error('batch requires a non-empty steps array (1..32).');
           }
           if (params.documentId !== undefined && (typeof params.documentId !== 'string' || params.documentId.trim() === '')) {
@@ -1070,7 +1091,12 @@ export function createBridgeHub(options = {}) {
             ...cleanDialog,
           };
         }
-        const finalRes = { browserId: entry.browserId, alias: getOwnProfileAlias(aliases, entry.browserId) || null, ...res };
+        const finalRes = {
+          browserId: entry.browserId,
+          alias: getOwnProfileAlias(aliases, entry.browserId) || null,
+          ...res,
+          ...(activateFocusSuppressed ? { focusWindowSuppressed: true } : {}),
+        };
         if ((method === 'interact' || method === 'batch') && params.observe) {
           const observeDeadlineEpochMs = Number.isFinite(rpcDeadlineEpochMs)
             ? rpcDeadlineEpochMs

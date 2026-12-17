@@ -40,7 +40,7 @@ npm run register-native-host -- --extension-id <32-char-extension-id> --verify
 npm run race:server
 ```
 Expected verification outputs:
-- `install-chrome-only`: JSON with `"ok": true, "hubHealthy": true, "hubVersion": "1.0.2"`.
+- `install-chrome-only`: JSON with `"ok": true, "hubHealthy": true, "hubVersion": "1.0.3"`.
 - `register-native-host --verify`: JSON with `"ok": true, "pingVerified": true` (and Windows registry key read-back on Windows).
 - `race:server`: prints `baseUrl: "http://127.0.0.1:18991"` with routes `/t4-host`, `/t5-upload`, `/t6-canvas`, `/t7-diagnostics`.
 

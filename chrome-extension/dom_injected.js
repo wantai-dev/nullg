@@ -1548,6 +1548,36 @@ export async function domBatchInjected(batchParams) {
 
   async function runBasicStep(step) {
     const action = step.action;
+    if (action === 'sleep' || action === 'wait') {
+      const rawMs = step.ms ?? step.delayMs ?? step.timeoutMs ?? 500;
+      const requestedMs = Math.trunc(Number(rawMs));
+      if (!Number.isFinite(Number(rawMs)) || requestedMs < 1 || requestedMs > 10000) {
+        return { error: `INVALID_PARAMS: action "${action}" requires ms (or delayMs) between 1 and 10000, got ${JSON.stringify(rawMs)}.` };
+      }
+      const startMs = Date.now();
+      const targetEnd = Math.min(startMs + requestedMs, batchDeadline);
+      while (Date.now() < targetEnd) {
+        if (isBatchCancelled()) {
+          return { error: 'CANCELLED: chrome_batch aborted by client cancellation during sleep.' };
+        }
+        const chunk = Math.min(100, Math.max(0, targetEnd - Date.now()));
+        if (chunk <= 0) break;
+        await new Promise((res) => setTimeout(res, chunk));
+      }
+      if (isBatchCancelled()) {
+        return { error: 'CANCELLED: chrome_batch aborted by client cancellation during sleep.' };
+      }
+      if (Date.now() >= batchDeadline && (Date.now() - startMs) < requestedMs) {
+        return { error: `BATCH_TIMEOUT: batch exceeded ${maxDurationMs}ms budget during sleep(${requestedMs}ms).` };
+      }
+      return {
+        ok: true,
+        action: 'sleep',
+        requestedMs,
+        sleptMs: Date.now() - startMs,
+        ...(action === 'wait' ? { aliasOf: 'sleep' } : {}),
+      };
+    }
     if (action === 'scroll') {
       const dy = Number.isFinite(Number(step.deltaY)) ? Number(step.deltaY) : 600;
       const hasExplicitTarget = step.ref !== undefined || step.selector !== undefined;
@@ -1620,6 +1650,13 @@ export async function domBatchInjected(batchParams) {
         key,
         targetMode: 'active_element',
         targetTag: String(targetEl.tagName || '').toLowerCase(),
+      };
+    }
+
+    const SUPPORTED_BASIC_TARGET_ACTIONS = new Set(['hover', 'click', 'fill', 'select_option', 'press_key']);
+    if (!SUPPORTED_BASIC_TARGET_ACTIONS.has(action)) {
+      return {
+        error: `Unknown batch action: "${action}". Supported actions: click, fill, press_key, select_option, hover, scroll, wait_for, sleep, extract, if_text, loop_until.`,
       };
     }
 

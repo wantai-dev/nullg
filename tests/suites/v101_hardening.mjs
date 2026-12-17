@@ -423,12 +423,34 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
       documentId: 'doc_live_1',
       steps: [
         { action: 'extract', selector: '#card', saveAs: 'cardText' },
+        { action: 'sleep', ms: 20 },
+        { action: 'wait', ms: 15 },
         { action: 'press_key', value: 'Escape' },
       ],
     });
     assert.equal(batchOk.ok, true, `batchOk failed: ${JSON.stringify(batchOk)}`);
     assert.equal(batchOk.vars?.cardText, 'Public Label', 'Container extract MUST redact nested sensitive OTP element');
     assert.ok(!String(batchOk.vars?.cardText || '').includes('TEST_OTP_123'));
+    assert.equal(batchOk.results?.[1]?.action, 'sleep');
+    assert.equal(batchOk.results?.[1]?.requestedMs, 20);
+    assert.equal(batchOk.results?.[2]?.action, 'sleep');
+    assert.equal(batchOk.results?.[2]?.aliasOf, 'sleep');
+
+    // 2g-ii. v1.0.3: chrome_batch sleep bounds + unknown action MUST fail with Unknown batch action (never misleading ref/selector error)
+    const batchBadSleep = await iCtx.domBatchInjected({
+      documentId: 'doc_live_1',
+      steps: [{ action: 'sleep', ms: 25000 }],
+    });
+    assert.equal(batchBadSleep.ok, false);
+    assert.match(String(batchBadSleep.results?.[0]?.error || ''), /INVALID_PARAMS.*1 and 10000/);
+
+    const batchUnknownAct = await iCtx.domBatchInjected({
+      documentId: 'doc_live_1',
+      steps: [{ action: 'nonexistent_op' }],
+    });
+    assert.equal(batchUnknownAct.ok, false);
+    assert.match(String(batchUnknownAct.results?.[0]?.error || ''), /Unknown batch action: "nonexistent_op"/);
+    assert.ok(!String(batchUnknownAct.results?.[0]?.error || '').includes('requires either "ref" or "selector"'));
 
     // 2h. v1.0.2: Zero-hijack background paste_clipboard (text, prevented text, image, file input, documentId & iframe guards)
     class MockDataTransfer {
@@ -576,7 +598,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
         runtime: {
           id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
           getURL: (p) => `chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/${p}`,
-          getManifest: () => ({ version: '1.0.2' }),
+          getManifest: () => ({ version: '1.0.3' }),
           onStartup: { addListener: () => {} },
           onInstalled: { addListener: () => {} },
           onMessage: { addListener: () => {} },
@@ -605,7 +627,10 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
           },
         },
         scripting: {
-          executeScript: async ({ target, args }) => {
+          executeScript: async ({ target, world, func, args }) => {
+            if (world === 'MAIN' && typeof func === 'function') {
+              return [{ frameId: 0, result: await func(...(args || [])) }];
+            }
             // Viewport probe
             if (!args || args.length === 0) {
               return [{ frameId: 0, result: { ...liveVp } }];
@@ -650,7 +675,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
         },
       },
     });
-    vm.runInContext(`${bgSrc}\nglobalThis.__exec = executeCommand;\nglobalThis.__leases = debuggerLeases;`, bgCtx);
+    vm.runInContext(`${bgSrc}\nglobalThis.__exec = executeCommand;\nglobalThis.__leases = debuggerLeases;\nglobalThis.__bridgeConfig = BRIDGE_CONFIG;`, bgCtx);
 
     // 3a. P0-03: eval timeout preserves active dialog hold, never calls Runtime.terminateExecution, blocks concurrent eval with EVAL_BUSY
     await bgCtx.__exec('dialog', { tabId: 77, action: 'watch' });
@@ -715,17 +740,49 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     const afterMouseCount = sentCdpMethods.filter((m) => m === 'Input.dispatchMouseEvent').length;
     assert.equal(afterMouseCount, beforeMouseCount, 'Rejected expectedState MUST dispatch ZERO mouse events');
 
-    // 3d. v1.0.2: activate_tab defaults to focusWindow:false (zero foreground hijack) and only focuses window when focusWindow:true
+    // 3d. v1.0.2 + v1.0.3: activate_tab defaults to focusWindow:false (zero foreground hijack) and warns when focusWindow:true is passed
     const silentAct = await bgCtx.__exec('activate_tab', { tabId: 77 });
     assert.equal(silentAct.focusedWindow, false);
+    assert.equal(silentAct.foregroundWarning, undefined);
     assert.equal(tabUpdateCalls.length, 1);
     assert.equal(windowUpdateCalls.length, 0, 'activate_tab default MUST NOT call chrome.windows.update(focused:true)');
 
     const loudAct = await bgCtx.__exec('activate_tab', { tabId: 77, focusWindow: true });
     assert.equal(loudAct.focusedWindow, true);
+    assert.match(String(loudAct.foregroundWarning || ''), /focusWindow:true pulled Chrome/);
     assert.equal(windowUpdateCalls.length, 1);
     assert.equal(windowUpdateCalls[0].wid, 9);
     assert.equal(windowUpdateCalls[0].opts?.focused, true);
+
+    // 3e. v1.0.3: chrome_eval auto-fallback to chrome.scripting MAIN world when another extension blocks chrome.debugger.attach
+    const origAttach = bgCtx.chrome.debugger.attach;
+    bgCtx.chrome.debugger.attach = async () => {
+      throw new Error('Cannot access a chrome-extension:// URL of different extension');
+    };
+    // Without localEvalMainWorldFn: preserves original DEBUGGER_BLOCKED_BY_OTHER_EXTENSION
+    delete bgCtx.__bridgeConfig.localEvalMainWorldFn;
+    await assert.rejects(
+      () => bgCtx.__exec('eval', { tabId: 88, expression: '1 + 2', timeoutMs: 2000 }),
+      /DEBUGGER_BLOCKED_BY_OTHER_EXTENSION/
+    );
+    // With localEvalMainWorldFn: recovers transparently via scripting_main_fallback
+    bgCtx.__bridgeConfig.localEvalMainWorldFn = async (expr) => {
+      if (expr === '__SIMULATE_CSP__') {
+        return { ok: false, cspBlocked: true, error: "Refused to evaluate a string as JavaScript ('unsafe-eval')" };
+      }
+      return { ok: true, value: { sum: 3, expr }, type: 'object' };
+    };
+    const fbEval = await bgCtx.__exec('eval', { tabId: 88, expression: '1 + 2', timeoutMs: 2000 });
+    assert.equal(fbEval.executionBackend, 'scripting_main_fallback');
+    assert.equal(fbEval.value?.sum, 3);
+    assert.match(String(fbEval.warning || ''), /chrome\.scripting fallback/);
+
+    // When page CSP also blocks unsafe-eval: surfaces combined DEBUGGER_BLOCKED_BY_OTHER_EXTENSION + CSP message
+    await assert.rejects(
+      () => bgCtx.__exec('eval', { tabId: 88, expression: '__SIMULATE_CSP__', timeoutMs: 2000 }),
+      /DEBUGGER_BLOCKED_BY_OTHER_EXTENSION[\s\S]*blocked by page CSP/
+    );
+    bgCtx.chrome.debugger.attach = origAttach;
   }
 
   // ===========================================================================
@@ -1203,5 +1260,5 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     }
   }
 
-  console.log('  PASS: NullG v1.0.1 + v1.0.2 hardening & zero-hijack speedup suite verified.');
+  console.log('  PASS: NullG v1.0.1 + v1.0.2 + v1.0.3 hardening & zero-hijack speedup suite verified.');
 }
