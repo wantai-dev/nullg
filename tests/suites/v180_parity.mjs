@@ -338,6 +338,67 @@ export async function runV180ParitySuite({ tempRoot, createBridgeHub, cuBin, ocr
       assert.match(nestedLoopErr.content[0].text, /INVALID_PARAM|WINDOW_|AMBIGUOUS_WINDOW|locked|Accessibility/);
     }
 
+    // v1.0.1: desktop_ax_batch click/scroll/type_text/key_combo/sleep + observe.includeScreenshot/grid validation
+    const badBatchClick = await wMcp.request('tools/call', {
+      name: 'desktop_ax_batch',
+      arguments: { app: 'Finder', steps: [{ action: 'click' }] },
+    });
+    if (!badBatchClick.isError) {
+      const bbc = JSON.parse(badBatchClick.content[0].text);
+      assert.equal(bbc.ok, false);
+      assert.match(String(bbc.results?.[0]?.error || ''), /INVALID_PARAM|finite numeric/);
+    } else {
+      assert.match(badBatchClick.content[0].text, /INVALID_PARAM|WINDOW_|AMBIGUOUS_WINDOW|locked|Accessibility/);
+    }
+    const badBatchType = await wMcp.request('tools/call', {
+      name: 'desktop_ax_batch',
+      arguments: { app: 'Finder', steps: [{ action: 'type_text', text: '' }] },
+    });
+    if (!badBatchType.isError) {
+      const bbt = JSON.parse(badBatchType.content[0].text);
+      assert.equal(bbt.ok, false);
+      assert.match(String(bbt.results?.[0]?.error || ''), /requires non-empty/);
+    } else {
+      assert.match(badBatchType.content[0].text, /WINDOW_|AMBIGUOUS_WINDOW|locked|Accessibility/);
+    }
+    const badObsBool = await wMcp.request('tools/call', {
+      name: 'desktop_ax_batch',
+      arguments: { app: 'Finder', steps: [{ action: 'sleep', delayMs: 20 }], observe: { includeScreenshot: 'yes' } },
+    });
+    assert.equal(badObsBool.isError, true);
+    assert.match(badObsBool.content[0].text, /INVALID_PARAM|includeScreenshot|locked|Accessibility/);
+
+    const winListForBatch = await wMcp.request('tools/call', {
+      name: 'desktop_list_windows',
+      arguments: {},
+    });
+    if (!winListForBatch.isError) {
+      const wl = JSON.parse(winListForBatch.content[0].text);
+      const safeWin = (wl.windows || []).find((w) => w.pid > 0 && w.windowId > 0 && !/1password|keychain|passwords|system settings/i.test(`${w.appName || ''} ${w.title || ''}`));
+      if (safeWin) {
+        const sleepObsRes = await wMcp.request('tools/call', {
+          name: 'desktop_ax_batch',
+          arguments: {
+            pid: safeWin.pid,
+            windowId: safeWin.windowId,
+            steps: [{ action: 'sleep', delayMs: 25 }],
+            observe: { includeTree: false, includeScreenshot: true, grid: true, gridStep: 100 },
+          },
+        });
+        if (!sleepObsRes.isError) {
+          const so = JSON.parse(sleepObsRes.content[0].text);
+          assert.equal(so.ok, true);
+          assert.equal(so.results?.[0]?.action, 'sleep');
+          assert.equal(so.observation?.nodes, undefined, 'includeTree:false must omit AX nodes');
+          if (so.observation?.screenshot) {
+            assert.equal(so.observation.screenshot.grid?.enabled, true);
+            assert.equal(sleepObsRes.content.length, 2, 'observe.includeScreenshot must return inline image block');
+            assert.equal(sleepObsRes.content[1].type, 'image');
+          }
+        }
+      }
+    }
+
     const cbBoth = await wMcp.request('tools/call', {
       name: 'desktop_clipboard',
       arguments: { action: 'write', text: 'a', filePath: ocrSampleImg },
@@ -1649,7 +1710,7 @@ export async function runV180ParitySuite({ tempRoot, createBridgeHub, cuBin, ocr
     });
     try {
       const init21 = await v21Mcp.request('initialize', { protocolVersion: '2024-11-05' });
-      assert.equal(init21.serverInfo?.version, '1.0.0');
+      assert.equal(init21.serverInfo?.version, '1.0.1');
       // desktop_ax_tree with titles OR-filter works cleanly
       const finderTitles = await v21Mcp.request('tools/call', {
         name: 'desktop_ax_tree',
@@ -1789,7 +1850,7 @@ export async function runV180ParitySuite({ tempRoot, createBridgeHub, cuBin, ocr
         type: 'hello',
         token: tok,
         browserId: 'prof-v21',
-        extensionVersion: '1.0.0',
+        extensionVersion: '1.0.1',
         workerInstanceId: 'w-v21',
         capabilities: ['v21_observe_ocr_dialog'],
         tabs: [{ id: 501, title: 'V21 Fixture', url: 'http://127.0.0.1:18991/t6-canvas', active: true }],

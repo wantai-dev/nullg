@@ -82,6 +82,36 @@ func parseOptionalBool(_ args: [String: Any], key: String, defaultValue: Bool = 
     return num.boolValue
 }
 
+func parseOptionalBoundedInt(_ args: [String: Any], key: String, min minVal: Int, max maxVal: Int, defaultValue: Int) throws -> Int {
+    guard let raw = args[key] else { return defaultValue }
+    guard !(raw is NSNull),
+          let d = jsonFiniteDouble(raw),
+          d.rounded(.towardZero) == d,
+          d >= Double(minVal),
+          d <= Double(maxVal) else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: '\(key)' must be an integer in [\(minVal), \(maxVal)] (got non-integer, boolean, null, or out-of-range value)."
+        ])
+    }
+    return Int(d)
+}
+
+func parseOptionalAppName(_ args: [String: Any], key: String = "app") throws -> String? {
+    guard let raw = args[key] else { return nil }
+    guard !(raw is NSNull), let str = raw as? String else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: '\(key)' must be a non-empty string."
+        ])
+    }
+    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: '\(key)' must be a non-empty string."
+        ])
+    }
+    return trimmed
+}
+
 func resolveSckHelperPath() -> String? {
     if compatEnv("NULLG_DISABLE_SCK", "AGY_DISABLE_SCK") == "1" {
         return nil

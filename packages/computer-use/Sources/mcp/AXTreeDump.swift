@@ -92,20 +92,24 @@ func dumpAXTree(
         return true
     }
 
-    func walk(_ elem: AXUIElement, depth: Int, ownerWid: UInt32?) throws {
-        if depth > maxDepth { return }
+    let maxRawDepth = max(48, maxDepth * 4)
+
+    func walk(_ elem: AXUIElement, depth: Int, rawDepth: Int, inWebArea: Bool, ownerWid: UInt32?) throws {
+        if depth > maxDepth || rawDepth > maxRawDepth { return }
         if !(try checkBudget()) { return }
         visited += 1
         applyAXMessagingTimeout(elem)
 
         if skeleton {
             let role: String = axAttr(elem, kAXRoleAttribute as String) ?? ""
-            let isDrillRoot = (depth == 0 && parentSnapshotId != nil)
-            let isContainer = skeletonContainerAXRoles.contains(role) || depth == 0
+            let isDrillRoot = (rawDepth == 0 && parentSnapshotId != nil)
+            let isContainer = skeletonContainerAXRoles.contains(role) || rawDepth == 0
             let isOpaqueContainer = skeletonOpaqueContainerAXRoles.contains(role) && !isDrillRoot
             let isKnownLeaf = skeletonLeafAXRoles.contains(role) && !isDrillRoot
-            let shouldDescend = depth < maxDepth && !isOpaqueContainer && !isKnownLeaf && !(role == "AXSplitter" && !isDrillRoot)
+            let isWrapperRole = (role == "AXGroup" || role == "AXGenericElement")
+            let shouldDescend = (depth < maxDepth || (depth >= 1 && isWrapperRole)) && rawDepth < maxRawDepth && !isOpaqueContainer && !isKnownLeaf && !(role == "AXSplitter" && !isDrillRoot)
             let childrenOpt: [AXUIElement]? = shouldDescend ? axAttr(elem, kAXChildrenAttribute as String) : nil
+            let isPassThrough = (depth >= 1 && isWrapperRole && (childrenOpt?.count ?? 0) == 1)
 
             if isContainer {
                 let attrs = axContainerAttrs(elem)
@@ -117,7 +121,8 @@ func dumpAXTree(
                 let labelLower = labelJoined.lowercased()
                 let matchesQuery = (qLower.isEmpty || roleLower.contains(qLower) || labelLower.contains(qLower))
                     && (titleNeedles.isEmpty || titleNeedles.contains { roleLower.contains($0) || labelLower.contains($0) })
-                if matchesQuery && (childCount > 0 || !labelJoined.isEmpty || depth == 0) {
+                let skipNoiseWrapper = isPassThrough && labelJoined.isEmpty && qLower.isEmpty && titleNeedles.isEmpty
+                if !skipNoiseWrapper && matchesQuery && (childCount > 0 || !labelJoined.isEmpty || rawDepth == 0) {
                     var entry: [String: Any] = [
                         "depth": depth,
                         "role": role,
@@ -141,15 +146,18 @@ func dumpAXTree(
                 }
             }
             if shouldDescend, let children = childrenOpt, try checkBudget() {
-                for child in children {
-                    try walk(child, depth: depth + 1, ownerWid: ownerWid)
-                    if truncated { break }
+                let nextDepth = isPassThrough ? depth : (depth + 1)
+                if nextDepth <= maxDepth {
+                    for child in children {
+                        try walk(child, depth: nextDepth, rawDepth: rawDepth + 1, inWebArea: inWebArea || role == "AXWebArea", ownerWid: ownerWid)
+                        if truncated { break }
+                    }
                 }
             }
             return
         }
 
-        let wantChildren = depth < maxDepth
+        let wantChildren = rawDepth < maxRawDepth
         let role: String
         let childrenOpt: [AXUIElement]?
         let batchedFull: AXBatchedFullNode?
@@ -165,8 +173,10 @@ func dumpAXTree(
             batchedFull = full
         }
 
+        let nowInWebArea = inWebArea || role == "AXWebArea"
         let isInteractive = interactiveAXRoles.contains(role)
         let shouldInspect = !interactiveOnly || isInteractive || role == "AXWindow"
+        var hasInterestingContent = false
 
         if shouldInspect {
             let info = batchedFull ?? axNodeFullAttrs(elem, includeChildren: false, maxValueLen: 120)
@@ -175,7 +185,7 @@ func dumpAXTree(
             let valueStr = info.value
 
             let labelJoined = [title, desc, valueStr].filter { !$0.isEmpty }.joined(separator: " | ")
-            let hasInterestingContent = interactiveOnly
+            hasInterestingContent = interactiveOnly
                 ? isInteractive
                 : (!labelJoined.isEmpty || isInteractive || role == "AXWindow")
 
@@ -209,16 +219,21 @@ func dumpAXTree(
             }
         }
 
-        if depth < maxDepth, let children = childrenOpt, try checkBudget() {
-            for child in children {
-                try walk(child, depth: depth + 1, ownerWid: ownerWid)
-                if truncated { break }
+        if let children = childrenOpt, !children.isEmpty, rawDepth < maxRawDepth, try checkBudget() {
+            let isWrapperRole = (role == "AXGroup" || role == "AXGenericElement")
+            let isTransparentWrapper = (depth >= 1 && isWrapperRole) && (children.count == 1 || (nowInWebArea && !hasInterestingContent))
+            let nextDepth = isTransparentWrapper ? depth : (depth + 1)
+            if nextDepth <= maxDepth {
+                for child in children {
+                    try walk(child, depth: nextDepth, rawDepth: rawDepth + 1, inWebArea: nowInWebArea, ownerWid: ownerWid)
+                    if truncated { break }
+                }
             }
         }
     }
 
     for tw in startRoots {
-        try walk(tw.element, depth: 0, ownerWid: tw.windowId)
+        try walk(tw.element, depth: 0, rawDepth: 0, inWebArea: false, ownerWid: tw.windowId)
         if truncated { break }
     }
 

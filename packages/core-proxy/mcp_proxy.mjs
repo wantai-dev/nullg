@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const PROXY_VERSION = '1.0.0';
+const PROXY_VERSION = '1.0.1';
 const MAX_NODE_TIMER_MS = 2_147_483_647;
 const MAX_TOOLS_LIST_PAGES = 20;
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
@@ -510,6 +510,7 @@ export class ChildMcpClient {
 
 async function main() {
   const initTimeoutMs = parsePositiveIntEnv('NULLG_PROXY_INIT_TIMEOUT_MS', 'AGY_PROXY_INIT_TIMEOUT_MS', 12000, 500);
+  const hasExplicitProxyCallTimeout = Boolean(readCompatEnv('NULLG_PROXY_CALL_TIMEOUT_MS', 'AGY_PROXY_CALL_TIMEOUT_MS'));
   const callTimeoutMs = parsePositiveIntEnv('NULLG_PROXY_CALL_TIMEOUT_MS', 'AGY_PROXY_CALL_TIMEOUT_MS', 60000, 500);
   const extraTools = parseExtraTools(readCompatEnv('NULLG_PROXY_EXTRA_TOOLS', 'AGY_PROXY_EXTRA_TOOLS'));
 
@@ -842,10 +843,21 @@ async function main() {
             return;
           }
           try {
+            let reqTimeoutMs = callTimeoutMs;
+            if (!hasExplicitProxyCallTimeout) {
+              const argTimeout = Number(msg.params?.arguments?.timeoutMs);
+              if (
+                (toolName === 'chrome_eval' || toolName === 'chrome_navigate' || toolName === 'chrome_interact')
+                && Number.isFinite(argTimeout)
+                && argTimeout > 0
+              ) {
+                reqTimeoutMs = Math.min(Math.max(callTimeoutMs, Math.round(argTimeout) + 15000), 135000);
+              }
+            }
             const result = await owner.request(
               'tools/call',
               { name: toolName, arguments: msg.params?.arguments || {} },
-              { clientIdKey: ck }
+              { clientIdKey: ck, timeoutMs: reqTimeoutMs }
             );
             sendJsonRpc({ jsonrpc: '2.0', id: msg.id, result });
           } catch (err) {

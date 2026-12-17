@@ -13,7 +13,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const PLUGINS_ROOT = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const LOCAL_NODE_BIN = path.join(os.homedir(), '.local', 'bin', 'node');
 const NODE_BIN = fs.existsSync(LOCAL_NODE_BIN) ? LOCAL_NODE_BIN : process.execPath;
-const TARGET_VERSION = '1.0.0';
+const TARGET_VERSION = '1.0.1';
 const EXPECTED_HUB_SCRIPT = path.join(REPO_ROOT, 'packages', 'chrome-bridge', 'hub.mjs');
 
 function realpathSafe(p) {
@@ -679,7 +679,7 @@ name: chrome-bridge
 description: Control the user's real signed-in Chrome browser across multiple Chrome profiles via the 12 Chrome tools exposed in agy-computer-use-core (incl. one-step observe, grid/zoom visual snapshots, ocr_click, dialog autoHandle, upload, and redacted console/network diagnostics) without port 9222 popups.
 ---
 
-# NullG Chrome Bridge Workflow (Core 24 Profile, v1.0.0)
+# NullG Chrome Bridge Workflow (Core 24 Profile, v1.0.1)
 
 Default Chrome tools in \`agy-computer-use-core\` (12):
 \`chrome_list_browsers\`, \`chrome_list_tabs\`, \`chrome_open_tab\`, \`chrome_navigate\`, \`chrome_close_tab\`, \`chrome_snapshot\`, \`chrome_interact\`, \`chrome_batch\`, \`chrome_eval\`, \`chrome_upload_files\`, \`chrome_dialog\`, \`chrome_diagnostics\`.
@@ -706,7 +706,7 @@ name: macos-computer-use
 description: Unified fast macOS GUI & desktop automation routing across 24 native-schema tools in agy-computer-use-core (12 Chrome + 12 native macOS; optional cua-driver via NULLG_PROXY_INCLUDE_CUA=1).
 ---
 
-# Unified macOS Computer Use Routing (Core 24 Profile, v1.0.0)
+# Unified macOS Computer Use Routing (Core 24 Profile, v1.0.1)
 
 Default \`agy-computer-use-core\` allowlist (24 tools, zero default \`cua-driver\` overhead):
 - **Chrome (12)**: \`chrome_list_browsers\`, \`chrome_list_tabs\`, \`chrome_open_tab\`, \`chrome_navigate\`, \`chrome_close_tab\`, \`chrome_snapshot\`, \`chrome_interact\`, \`chrome_batch\`, \`chrome_eval\`, \`chrome_upload_files\`, \`chrome_dialog\`, \`chrome_diagnostics\`
@@ -716,11 +716,11 @@ Default \`agy-computer-use-core\` allowlist (24 tools, zero default \`cua-driver
 ## Tiered Routing Order
 
 1. **Tier 1 — Real Chrome Web Pages**: \`chrome_snapshot\` (\`since: "latest"\`, \`allFrames: true\`) + \`chrome_batch\` (\`ifExists\`/\`retry\`) + \`chrome_upload_files\` / \`chrome_dialog\` / \`chrome_diagnostics\`.
-2. **Tier 2 — Native macOS Apps (Background, Zero Focus Steal)**:
+2. **Tier 2 — Native & Electron macOS Apps (Background, Zero Focus Steal)**:
    - \`desktop_list_windows\` (~1–2ms; pass \`includeOffscreen: true\` for minimized/other-Space/modal layer-8 windows).
    - \`desktop_app\` (\`list\` with \`includeInstalled\`, background \`launch\` with \`activate: false\`, \`quit\`, \`kill\` with \`confirmSensitive: true\`).
-   - \`desktop_ax_tree\`: use \`skeleton: true\` + \`rootRef\` on dense apps; use \`format: "compact"\` + \`since: "latest"\` to minimize tokens; pass \`includeScreenshot: true\` for single-turn AX+image inspection.
-   - \`desktop_ax_batch\`: pack 1–32 steps (\`press\`, \`open\`, \`show_menu\`, \`select\`, \`set_value\`, \`set_selected_text\`, \`invoke_menu\`, \`wait_for\`, \`verify\`) with \`ifExists\` and \`retry\`.
+   - \`desktop_ax_tree\`: automatically enables Electron \`AXManualAccessibility\` and compresses deep \`AXGroup\` / \`AXWebArea\` wrappers; use \`skeleton: true\` + \`rootRef\` or \`interactiveOnly: true\` + \`format: "compact"\` + \`since: "latest"\`; pass \`includeScreenshot: true\` for single-turn AX+image inspection.
+   - \`desktop_ax_batch\`: pack 1–32 ordered steps (\`press\`, \`open\`, \`show_menu\`, \`select\`, \`set_value\`, \`set_selected_text\`, \`invoke_menu\`, \`ocr_click\`, \`click\`, \`scroll\`, \`type_text\`, \`key_combo\`, \`sleep\`, \`extract\`, \`loop_until\`, \`wait_for\`, \`verify\`) with \`ifExists\`, \`retry\`, and one-step \`observe\` (AX tree and/or \`includeScreenshot: true, grid: true\`).
    - \`desktop_invoke_menu\` & \`desktop_window_control\` (\`set_frame\` with read-back, \`minimize\`, \`restore\`, \`raise\`, \`focus\`).
    - \`desktop_clipboard\`: read types/text or write text, regular image, or file URL (rejects symlinks).
 3. **Tier 3 — Opaque / Canvas / Icon-Only UI**:

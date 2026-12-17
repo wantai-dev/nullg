@@ -12,7 +12,7 @@ import { parseOptionalFrameId } from './snapshot_registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_SCRIPT = path.join(__dirname, 'hub.mjs');
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.0.1';
 
 const OBSERVE_OPTION_SCHEMA = {
   oneOf: [
@@ -166,10 +166,11 @@ const TOOLS = [
       properties: {
         tabId: { type: 'integer', description: 'Target tabId.' },
         browser: { type: 'string', description: 'Optional browserId/alias.' },
-        selector: { type: 'string', description: 'Optional CSS selector to scope snapshot to a subtree.' },
-        includeText: { type: 'boolean', description: 'Include readable visible text summary (default true).', default: true },
+        selector: { type: 'string', description: 'Optional CSS selector (<=512 chars) to scope snapshot to one or more matching subtrees (bounded multi-root, max 20 visible roots, shadow DOM fallback).' },
+        includeText: { type: 'boolean', description: 'Include readable visible text summary with sensitive input/OTP subtree redaction (default true).', default: true },
         maxChars: { type: 'integer', minimum: 1, maximum: 100000, description: 'Maximum text characters returned (1..100000, default 12000).', default: 12000 },
-        allFrames: { type: 'boolean', description: 'Include accessible same-origin and cross-origin iframes (default false).', default: false },
+        allFrames: { type: 'boolean', description: 'Include accessible same-origin and cross-origin iframes (default false). Auto-degrades to main frame with partialFrames:true if an iframe stalls past allFramesTimeoutMs.', default: false },
+        allFramesTimeoutMs: { type: 'integer', minimum: 500, maximum: 30000, default: 12000, description: 'Timeout in ms before allFrames:true degrades monotonically to main frame (500..30000, default 12000).' },
         frameId: { type: 'integer', minimum: 0, description: 'Optional specific Chrome frameId (0 = main frame) to snapshot.' },
         since: { type: 'string', description: 'Optional "latest" or prior snapshotId to return an incremental diff (added/changed/removed + unchangedRefShifts + textPatch). For unchanged refs not in unchangedRefShifts, swap baseRefPrefix for refPrefix. Automatically falls back to full snapshot when baseline is missing, invalidated, cross-tab/cross-profile, scope-mismatched, or document changed.' },
         includeScreenshot: { type: 'boolean', description: 'Also attach an inline tab screenshot in the same call (default false).', default: false },
@@ -239,6 +240,7 @@ const TOOLS = [
         tabId: { type: 'integer', description: 'Target tabId.' },
         browser: { type: 'string', description: 'Optional browserId/alias.' },
         frameId: { type: 'integer', minimum: 0, description: 'Optional explicit frameId (auto-derived from refs; all steps in a batch must share one frameId).' },
+        documentId: { type: 'string', description: 'Optional documentId from chrome_snapshot enforced across all batch steps (including targetless press_key and nested branches).' },
         stopOnError: { type: 'boolean', description: 'Abort remaining steps on first error (default true).', default: true },
         steps: {
           type: 'array',
@@ -290,13 +292,14 @@ const TOOLS = [
   },
   {
     name: 'chrome_eval',
-    description: 'Execute JavaScript inside the real Chrome tab (supports async/Promise return values in MAIN or ISOLATED world) without needing port 9222.',
+    description: 'Execute JavaScript inside the real Chrome tab (supports async/Promise return values in MAIN or ISOLATED world) without needing port 9222. Prefer chrome_snapshot / chrome_batch extract for pure DOM reads when another extension blocks debugger attach.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'integer', description: 'Target tabId.' },
         expression: { type: 'string', description: 'JavaScript expression or async IIFE body to evaluate (e.g. "document.title" or "(() => ({ url: location.href }))()").' },
         world: { type: 'string', enum: ['MAIN', 'ISOLATED'], description: 'Execution world (default "MAIN").', default: 'MAIN' },
+        timeoutMs: { type: 'integer', minimum: 500, maximum: 120000, default: 20000, description: 'Optional evaluation timeout in ms (500..120000, default 20000).' },
         browser: { type: 'string', description: 'Optional browserId/alias.' },
       },
       required: ['tabId', 'expression'],

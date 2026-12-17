@@ -62,12 +62,16 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
 
     case "desktop_focus_app":
         let locked = isScreenLocked()
-        let appName = args["app"] as? String
+        let appName = try parseOptionalAppName(args)
         let pidVal = try parseOptionalPid(args)
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
-        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
-            throw NSError(domain: "agy.computer-use", code: 40, userInfo: [NSLocalizedDescriptionKey: "Running application not found for '\(appName ?? String(pidVal ?? 0))'."])
-        }
+        let targetApp = try resolveRunningAppStrict(
+            appName: appName,
+            pid: pidVal,
+            windowId: nil,
+            allowFrontmostFallback: false,
+            requireKnownBundleIdForWindow: false
+        )
         try enforceWritePolicy(
             bundleId: targetApp.bundleIdentifier,
             appName: targetApp.localizedName,
@@ -75,19 +79,35 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
             confirmSensitive: confirmSensitive,
             kind: .click
         )
-        var activated = targetApp.activate(options: [.activateAllWindows])
-        if !activated && !locked, let bundleURL = targetApp.bundleURL {
-            let openProc = Process()
-            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            openProc.arguments = ["-a", bundleURL.path]
-            try? openProc.run()
-            openProc.waitUntilExit()
-            usleep(120_000)
-            activated = targetApp.isActive || (openProc.terminationStatus == 0)
+        _ = targetApp.activate(options: [.activateAllWindows])
+        var frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let focusDeadline = CFAbsoluteTimeGetCurrent() + 0.50
+        while frontPid != targetApp.processIdentifier && CFAbsoluteTimeGetCurrent() < focusDeadline {
+            try throwIfCancelled(reqKey)
+            usleep(25_000)
+            frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         }
+        var fallbackUsed = false
+        if frontPid != targetApp.processIdentifier && !locked, let bundleURL = targetApp.bundleURL {
+            fallbackUsed = true
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + .milliseconds(400))
+            let retryDeadline = CFAbsoluteTimeGetCurrent() + 0.25
+            while frontPid != targetApp.processIdentifier && CFAbsoluteTimeGetCurrent() < retryDeadline {
+                try throwIfCancelled(reqKey)
+                usleep(25_000)
+                frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            }
+        }
+        let activated = (frontPid == targetApp.processIdentifier)
         var raisedWindowTitle: String? = nil
         if let wantTitle = args["windowTitle"] as? String, !wantTitle.isEmpty, AXIsProcessTrusted(), !locked {
-            let appElem = AXUIElementCreateApplication(targetApp.processIdentifier)
+            let appElem = makeTimedAppElement(pid: targetApp.processIdentifier)
             if let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) {
                 for w in wins {
                     let t: String = axAttr(w, kAXTitleAttribute as String) ?? ""
@@ -99,11 +119,16 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 }
             }
         }
+        let actualFront = NSWorkspace.shared.frontmostApplication
         return [
             "activated": activated,
+            "verified": activated,
+            "fallbackUsed": fallbackUsed,
             "screenLocked": locked,
             "appName": targetApp.localizedName ?? "",
             "pid": targetApp.processIdentifier,
+            "actualFrontmostPid": actualFront?.processIdentifier ?? -1,
+            "actualFrontmostApp": actualFront?.localizedName ?? "",
             "raisedWindowTitle": raisedWindowTitle as Any,
         ]
 
@@ -452,14 +477,18 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
 
     case "desktop_ax_tree":
         let locked = isScreenLocked()
-        let appName = args["app"] as? String
+        let wid = try parseOptionalWindowId(args)
+        let appName = try parseOptionalAppName(args)
         let pidVal = try parseOptionalPid(args)
-        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
-            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
-        }
+        let targetApp = try resolveRunningAppStrict(
+            appName: appName,
+            pid: pidVal,
+            windowId: wid,
+            allowFrontmostFallback: true,
+            requireKnownBundleIdForWindow: wid != nil
+        )
         try enforceReadPolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName)
 
-        let wid = try parseOptionalWindowId(args)
         let rootRef = args["rootRef"] as? String
         let skeleton = try parseOptionalBool(args, key: "skeleton", defaultValue: false)
         let format = ((args["format"] as? String) ?? "json").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -470,9 +499,9 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         }
         let sinceParam = (args["since"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let includeScreenshot = try parseOptionalBool(args, key: "includeScreenshot", defaultValue: false)
-        let maxDepth = (args["maxDepth"] as? NSNumber)?.intValue ?? 7
+        let maxDepth = (args["maxDepth"] as? NSNumber)?.intValue ?? 12
         let maxNodes = (args["maxNodes"] as? NSNumber)?.intValue ?? 150
-        let maxVisited = (args["maxVisited"] as? NSNumber)?.intValue ?? 1200
+        let maxVisited = (args["maxVisited"] as? NSNumber)?.intValue ?? 2400
         let timeoutMs = (args["timeoutMs"] as? NSNumber)?.intValue ?? 1500
         let interactiveOnly = try parseOptionalBool(args, key: "interactiveOnly", defaultValue: false)
         let query = args["query"] as? String
@@ -593,17 +622,21 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
 
     case "desktop_ax_press":
         let wid = try parseOptionalWindowId(args)
-        let appName = args["app"] as? String
+        let appName = try parseOptionalAppName(args)
         let pidVal = try parseOptionalPid(args)
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
         let skipFp = try parseOptionalBool(args, key: "skipFingerprintCheck", defaultValue: false)
         let exactOnly = try parseOptionalBool(args, key: "exact", defaultValue: false)
         if let ref = args["ref"] as? String, !ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            var expectedPid = pidVal
-            if expectedPid == nil, let an = appName, !an.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                guard let resolvedApp = resolveRunningApp(appName: an, pid: nil) else {
-                    throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found for '\(an)'."])
-                }
+            var expectedPid: Int32? = nil
+            if appName != nil || pidVal != nil || wid != nil {
+                let resolvedApp = try resolveRunningAppStrict(
+                    appName: appName,
+                    pid: pidVal,
+                    windowId: wid,
+                    allowFrontmostFallback: false,
+                    requireKnownBundleIdForWindow: wid != nil
+                )
                 expectedPid = resolvedApp.processIdentifier
             }
             var res = try pressAXRef(
@@ -629,9 +662,13 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         guard !matcher.queries.isEmpty || matcher.regex != nil else {
             throw NSError(domain: "agy.computer-use", code: 49, userInfo: [NSLocalizedDescriptionKey: "Provide either 'ref' (from desktop_ax_tree), 'title', 'titles', or 'titleRegex'."])
         }
-        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
-            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
-        }
+        let targetApp = try resolveRunningAppStrict(
+            appName: appName,
+            pid: pidVal,
+            windowId: wid,
+            allowFrontmostFallback: true,
+            requireKnownBundleIdForWindow: wid != nil
+        )
         let role = args["role"] as? String
         var res = try pressAXElement(
             app: targetApp,
@@ -654,15 +691,19 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         return try runAXBatch(args: args, reqKey: reqKey)
 
     case "desktop_invoke_menu":
-        let appName = args["app"] as? String
+        let appName = try parseOptionalAppName(args)
         let pidVal = try parseOptionalPid(args)
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
         guard let pathSegs = args["path"] as? [String], !pathSegs.isEmpty else {
             throw NSError(domain: "agy.computer-use", code: 49, userInfo: [NSLocalizedDescriptionKey: "INVALID_PARAM: 'path' must be a non-empty array of menu segment strings."])
         }
-        guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
-            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
-        }
+        let targetApp = try resolveRunningAppStrict(
+            appName: appName,
+            pid: pidVal,
+            windowId: nil,
+            allowFrontmostFallback: true,
+            requireKnownBundleIdForWindow: false
+        )
         var res = try invokeAXMenu(app: targetApp, path: pathSegs, confirmSensitive: confirmSensitive, reqKey: reqKey)
         res["contentSecurity"] = buildContentSecurity(
             sourceKind: "desktop_invoke_menu",
@@ -698,11 +739,12 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
         let verifyVisualChange = try parseOptionalBool(args, key: "verifyVisualChange", defaultValue: false)
         let parsedWid = try parseOptionalWindowId(args)
+        let mouseAppName = try parseOptionalAppName(args)
         let delivery = try validateDeliveryTarget(
             deliveryMode: args["deliveryMode"] as? String,
             pid: try parseOptionalPid(args),
             windowId: parsedWid,
-            appName: args["app"] as? String
+            appName: mouseAppName
         )
         if delivery.mode == "background", let bgApp = delivery.app {
             var bgLabel: String? = nil
@@ -723,10 +765,16 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 kind: .click
             )
         } else if action == "scroll" {
+            if let boundApp = delivery.app {
+                try enforceWritePolicy(bundleId: boundApp.bundleIdentifier, appName: boundApp.localizedName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
+            }
             for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
                 try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
             }
         } else if action != "move" {
+            if let boundApp = delivery.app {
+                try enforceWritePolicy(bundleId: boundApp.bundleIdentifier, appName: boundApp.localizedName, targetLabel: nil, confirmSensitive: confirmSensitive, kind: .click)
+            }
             for hit in inspectWriteTargetsAtPoint(x: x, y: y) {
                 try enforceWritePolicy(bundleId: hit.bundleId, appName: hit.appName, targetLabel: hit.label, confirmSensitive: confirmSensitive, kind: .click)
             }
@@ -736,6 +784,28 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 }
             }
         }
+        let deltaY = Int32(try parseOptionalBoundedInt(args, key: "deltaY", min: -100_000, max: 100_000, defaultValue: -300))
+        let deltaX = Int32(try parseOptionalBoundedInt(args, key: "deltaX", min: -100_000, max: 100_000, defaultValue: 0))
+        let repeatCount = try parseOptionalBoundedInt(args, key: "repeatCount", min: 1, max: 30, defaultValue: 1)
+        let intervalMs = try parseOptionalBoundedInt(args, key: "intervalMs", min: 10, max: 200, defaultValue: 25)
+        let steps = try parseOptionalBoundedInt(args, key: "steps", min: 1, max: 60, defaultValue: 12)
+        let stepDelayMs = try parseOptionalBoundedInt(args, key: "stepDelayMs", min: 5, max: 100, defaultValue: 12)
+        let holdStartMs = try parseOptionalBoundedInt(args, key: "holdStartMs", min: 0, max: 500, defaultValue: 0)
+        let holdEndMs = try parseOptionalBoundedInt(args, key: "holdEndMs", min: 0, max: 500, defaultValue: 0)
+        let mods = args["modifiers"] as? [String]
+
+        // Validate gesture duration cap BEFORE any pre-capture side effects
+        if action == "scroll" && (repeatCount - 1) * intervalMs > 5000 {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: scroll gesture duration \((repeatCount - 1) * intervalMs)ms exceeds 5000ms cap."
+            ])
+        }
+        if action == "drag" && (holdStartMs + steps * stepDelayMs + holdEndMs) > 5000 {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: drag gesture duration \(holdStartMs + steps * stepDelayMs + holdEndMs)ms exceeds 5000ms cap."
+            ])
+        }
+
         var visualWid = parsedWid
         if verifyVisualChange && visualWid == nil, let bgApp = delivery.app {
             let appElem = makeTimedAppElement(pid: bgApp.processIdentifier)
@@ -744,6 +814,8 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
         }
         var beforeTmp: String? = nil
         var afterTmp: String? = nil
+        var visualOwnerPid: Int32? = nil
+        var preCaptureSkippedReason: String? = nil
         defer {
             if let p = beforeTmp { try? FileManager.default.removeItem(atPath: p) }
             if let p = afterTmp { try? FileManager.default.removeItem(atPath: p) }
@@ -752,34 +824,60 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
             if let info = findWindowBoundsAndPid(windowId: vwid), info.pid > 0,
                let owner = NSRunningApplication(processIdentifier: info.pid) {
                 try enforceReadPolicy(bundleId: owner.bundleIdentifier, appName: owner.localizedName)
+                visualOwnerPid = info.pid
             }
             let tmpPath = NSTemporaryDirectory() + "agy-vdiff-before-\(UUID().uuidString.prefix(8)).jpg"
             if let cap = try? captureScreenOrWindow(windowId: vwid, region: nil, outputPath: tmpPath, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
                 beforeTmp = cap.savedPath
+            } else {
+                preCaptureSkippedReason = "pre_capture_failed"
             }
         }
-        let deltaY = (args["deltaY"] as? NSNumber)?.int32Value ?? -300
-        let deltaX = (args["deltaX"] as? NSNumber)?.int32Value ?? 0
-        let mods = args["modifiers"] as? [String]
         var res = try performMouseAction(
             action: action, x: x, y: y, toX: toX, toY: toY,
             deltaX: deltaX, deltaY: deltaY, modifiers: mods,
-            deliveryMode: delivery.mode, targetPid: delivery.pid
+            deliveryMode: delivery.mode, targetPid: delivery.pid,
+            repeatCount: repeatCount, intervalMs: intervalMs,
+            steps: steps, stepDelayMs: stepDelayMs,
+            holdStartMs: holdStartMs, holdEndMs: holdEndMs,
+            reqKey: reqKey
         )
         if verifyVisualChange {
             if let bPath = beforeTmp, let vwid = visualWid {
+                try throwIfCancelled(reqKey)
                 usleep(160_000)
-                let tmpAfter = NSTemporaryDirectory() + "agy-vdiff-after-\(UUID().uuidString.prefix(8)).jpg"
-                if let capAfter = try? captureScreenOrWindow(windowId: vwid, region: nil, outputPath: tmpAfter, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
-                    afterTmp = capAfter.savedPath
-                    if let diff = computeVisualDiff(beforePath: bPath, afterPath: capAfter.savedPath) {
-                        res["visualDiff"] = visualDiffDict(diff)
-                        if delivery.mode == "background" && !diff.changed && action != "move" {
-                            res["backgroundIgnoredSuspected"] = true
-                            res["hint"] = "No visual change detected after background CGEventPostToPid; target app may ignore background CGEvents. Retry with desktop_ax_press or deliveryMode='hid'."
+                try throwIfCancelled(reqKey)
+                var canCaptureAfter = true
+                if let info = findWindowBoundsAndPid(windowId: vwid), info.pid > 0 {
+                    if let expectedOwner = visualOwnerPid, info.pid != expectedOwner {
+                        canCaptureAfter = false
+                        res["visualDiffSkipped"] = "window_owner_changed"
+                    } else if let owner = NSRunningApplication(processIdentifier: info.pid) {
+                        try enforceReadPolicy(bundleId: owner.bundleIdentifier, appName: owner.localizedName)
+                    }
+                } else {
+                    canCaptureAfter = false
+                    res["visualDiffSkipped"] = "window_closed_after_action"
+                }
+                if canCaptureAfter {
+                    let tmpAfter = NSTemporaryDirectory() + "agy-vdiff-after-\(UUID().uuidString.prefix(8)).jpg"
+                    if let capAfter = try? captureScreenOrWindow(windowId: vwid, region: nil, outputPath: tmpAfter, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
+                        afterTmp = capAfter.savedPath
+                        if let diff = computeVisualDiff(beforePath: bPath, afterPath: capAfter.savedPath) {
+                            res["visualDiff"] = visualDiffDict(diff)
+                            if delivery.mode == "background" && !diff.changed && action != "move" {
+                                res["backgroundIgnoredSuspected"] = true
+                                res["hint"] = "No visual change detected after background CGEventPostToPid; target app may ignore background CGEvents. Retry with desktop_ax_press or deliveryMode='hid'."
+                            }
+                        } else {
+                            res["visualDiffSkipped"] = "visual_diff_compute_failed"
                         }
+                    } else {
+                        res["visualDiffSkipped"] = "post_capture_failed"
                     }
                 }
+            } else if let skipReason = preCaptureSkippedReason {
+                res["visualDiffSkipped"] = skipReason
             } else {
                 res["visualDiffSkipped"] = "Pass windowId (or single-window background target) to enable verifyVisualChange."
             }
@@ -788,11 +886,12 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
 
     case "desktop_keyboard":
         let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
+        let keyAppName = try parseOptionalAppName(args)
         let delivery = try validateDeliveryTarget(
             deliveryMode: args["deliveryMode"] as? String,
             pid: try parseOptionalPid(args),
             windowId: try parseOptionalWindowId(args),
-            appName: args["app"] as? String
+            appName: keyAppName
         )
         let policyApp = delivery.app ?? NSWorkspace.shared.frontmostApplication
         let focusedLabel = inspectFocusedKeyboardLabel(app: policyApp)

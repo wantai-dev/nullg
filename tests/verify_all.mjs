@@ -10,6 +10,7 @@ import { runReloadHubAndRoutingSuite } from './suites/reload_hub_and_routing.mjs
 import { runSnapshotDiffSuite } from './suites/snapshot_diff.mjs';
 import { runSwiftEofCleanupSuite, runSwiftOcrAndSecuritySuite } from './suites/swift_ocr_and_security.mjs';
 import { runSyntaxAndManifestSuite } from './suites/syntax_manifest.mjs';
+import { runV101HardeningSuite } from './suites/v101_hardening.mjs';
 import { runV180ParitySuite } from './suites/v180_parity.mjs';
 
 async function runTests(createBridgeHub, testHubConfigDir) {
@@ -25,6 +26,7 @@ async function runTests(createBridgeHub, testHubConfigDir) {
     await runReloadHubAndRoutingSuite({ tempRoot, createBridgeHub, testHubConfigDir });
     await runReloadExtensionVmAndCliSuite({ tempRoot });
     await runV180ParitySuite({ tempRoot, createBridgeHub, ...swiftCtx });
+    await runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin: swiftCtx.cuBin });
 
     console.log(
       `  PASS: Swift MCP v1.8.0 core suite verified (Accessibility=${swiftCtx.permData.accessibilityGranted}, ScreenRecording=${swiftCtx.permData.screenRecordingGranted}, Displays=${swiftCtx.permData.displays.length}, OCR="${swiftCtx.joinedText}" @ (${swiftCtx.firstHit.centerX},${swiftCtx.firstHit.centerY})).`

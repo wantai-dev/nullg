@@ -203,21 +203,15 @@ func handleWindowControl(args: [String: Any], reqKey: String?) throws -> [String
     let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let confirmSensitive = try parseOptionalBool(args, key: "confirmSensitive", defaultValue: false)
     let wid = try parseOptionalWindowId(args)
-    var pidVal = try parseOptionalPid(args)
-    let appName = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    if pidVal == nil, let w = wid, let info = findWindowBoundsAndPid(windowId: w), info.pid > 0 {
-        pidVal = info.pid
-    }
-    if pidVal == nil && wid == nil && (appName ?? "").isEmpty {
-        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
-            NSLocalizedDescriptionKey: "INVALID_PARAM: desktop_window_control requires an explicit 'windowId', 'pid', or 'app'."
-        ])
-    }
-    guard let targetApp = resolveRunningApp(appName: (appName?.isEmpty == false) ? appName : nil, pid: pidVal) else {
-        throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
-            NSLocalizedDescriptionKey: "Target application not found. Pass windowId, pid, or app."
-        ])
-    }
+    let pidVal = try parseOptionalPid(args)
+    let appName = try parseOptionalAppName(args)
+    let targetApp = try resolveRunningAppStrict(
+        appName: appName,
+        pid: pidVal,
+        windowId: wid,
+        allowFrontmostFallback: false,
+        requireKnownBundleIdForWindow: wid != nil
+    )
     try enforceWritePolicy(
         bundleId: targetApp.bundleIdentifier,
         appName: targetApp.localizedName,
@@ -349,22 +343,132 @@ func handleWindowControl(args: [String: Any], reqKey: String?) throws -> [String
         return out
 
     case "focus":
-        let activated = targetApp.activate(options: [.activateAllWindows])
-        var raisedWid: UInt32? = nil
-        if wid != nil || (args["windowTitle"] as? String)?.isEmpty == false {
-            if let target = try? resolveSingleWindow() {
-                _ = AXUIElementPerformAction(target.element, kAXRaiseAction as CFString)
-                raisedWid = target.windowId ?? wid
+        let hasWindowTarget = (wid != nil) || !((args["windowTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        var singleTarget: (element: AXUIElement, windowId: UInt32?)? = nil
+        if hasWindowTarget {
+            // Fail closed before activating if the requested window does not exist or is ambiguous.
+            singleTarget = try resolveSingleWindow()
+        }
+        let expectedWid = singleTarget?.windowId ?? wid
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.65
+
+        func checkFocusState() -> (appFrontmost: Bool, windowFocused: Bool, frontPid: Int32, frontApp: String, focusedWid: UInt32?) {
+            let front = NSWorkspace.shared.frontmostApplication
+            let fPid = front?.processIdentifier ?? -1
+            let fName = front?.localizedName ?? ""
+            let appOk = (fPid == targetApp.processIdentifier) && !targetApp.isTerminated
+            if !hasWindowTarget {
+                return (appOk, true, fPid, fName, nil)
             }
+            var focusedWid: UInt32? = nil
+            var winOk = false
+            if appOk, let rawFocused: AXUIElement = axAttr(appElem, kAXFocusedWindowAttribute as String) {
+                focusedWid = axWindowId(of: rawFocused)
+                if let expEl = singleTarget?.element, CFEqual(rawFocused, expEl) {
+                    winOk = true
+                } else if let ew = expectedWid, let fw = focusedWid, ew == fw {
+                    winOk = true
+                }
+            }
+            return (appOk, winOk, fPid, fName, focusedWid)
+        }
+
+        if let target = singleTarget {
+            applyAXMessagingTimeout(target.element)
+            _ = AXUIElementPerformAction(target.element, kAXRaiseAction as CFString)
+        }
+        _ = targetApp.activate(options: [.activateAllWindows])
+
+        var state = checkFocusState()
+        let firstPhaseLimit = min(deadline, CFAbsoluteTimeGetCurrent() + 0.16)
+        while !(state.appFrontmost && state.windowFocused) && CFAbsoluteTimeGetCurrent() < firstPhaseLimit {
+            try throwIfCancelled(reqKey)
+            usleep(25_000)
+            state = checkFocusState()
+        }
+
+        var fallbackUsed = false
+        if !(state.appFrontmost && state.windowFocused),
+           !targetApp.isTerminated,
+           let bundleURL = targetApp.bundleURL,
+           CFAbsoluteTimeGetCurrent() < deadline {
+            fallbackUsed = true
+            final class FocusOpenGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var expired = false
+                private var launchedPid: Int32? = nil
+                func expire() { lock.lock(); expired = true; lock.unlock() }
+                func complete(pid: Int32?) -> Bool {
+                    lock.lock(); defer { lock.unlock() }
+                    if expired { return false }
+                    launchedPid = pid
+                    return true
+                }
+                func resultPid() -> Int32? { lock.lock(); defer { lock.unlock() }; return launchedPid }
+            }
+            let gate = FocusOpenGate()
+            let sem = DispatchSemaphore(value: 0)
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            cfg.createsNewApplicationInstance = false
+            cfg.hides = false
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { app, _ in
+                _ = gate.complete(pid: app?.processIdentifier)
+                sem.signal()
+            }
+            let remSec = max(0.05, min(0.35, deadline - CFAbsoluteTimeGetCurrent()))
+            let waitRes = sem.wait(timeout: .now() + remSec)
+            if waitRes == .timedOut || requestTracker.isCancelled(reqKey) {
+                gate.expire()
+                try throwIfCancelled(reqKey)
+            } else if let lp = gate.resultPid(), lp == targetApp.processIdentifier, !targetApp.isTerminated {
+                if let target = singleTarget {
+                    applyAXMessagingTimeout(target.element)
+                    _ = AXUIElementPerformAction(target.element, kAXRaiseAction as CFString)
+                }
+            }
+            state = checkFocusState()
+            while !(state.appFrontmost && state.windowFocused) && CFAbsoluteTimeGetCurrent() < deadline {
+                try throwIfCancelled(reqKey)
+                usleep(25_000)
+                state = checkFocusState()
+            }
+        }
+
+        let fullyVerified = state.appFrontmost && state.windowFocused
+        var reason: String? = nil
+        if targetApp.isTerminated {
+            reason = "TARGET_APP_TERMINATED"
+        } else if !state.appFrontmost {
+            reason = "APP_NOT_FRONTMOST"
+        } else if hasWindowTarget && !state.windowFocused {
+            reason = "FOCUSED_WINDOW_MISMATCH"
         }
         var out: [String: Any] = [
             "ok": true,
             "action": "focus",
-            "activated": activated,
+            "activated": state.appFrontmost,
+            "appVerified": state.appFrontmost,
+            "verified": fullyVerified,
+            "fallbackUsed": fallbackUsed,
             "pid": targetApp.processIdentifier,
             "appName": targetApp.localizedName ?? "",
+            "actualFrontmostPid": state.frontPid,
+            "actualFrontmostApp": state.frontApp,
         ]
-        if let rw = raisedWid { out["windowId"] = rw }
+        if hasWindowTarget {
+            out["windowVerified"] = state.windowFocused
+        }
+        if let ew = expectedWid {
+            out["windowId"] = ew
+            out["requestedWindowId"] = ew
+        }
+        if let fw = state.focusedWid {
+            out["actualFocusedWindowId"] = fw
+        }
+        if let r = reason {
+            out["reason"] = r
+        }
         return out
 
     default:
@@ -525,11 +629,24 @@ func handleDesktopApp(args: [String: Any], reqKey: String?) throws -> [String: A
                 NSLocalizedDescriptionKey: "LAUNCH_FAILED: \(err.localizedDescription)"
             ])
         }
+        let launchedPid = launched?.processIdentifier ?? 0
+        var actuallyFrontmost = false
+        if activate && launchedPid > 0 {
+            let verifyDeadline = CFAbsoluteTimeGetCurrent() + 0.30
+            while CFAbsoluteTimeGetCurrent() < verifyDeadline {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == launchedPid {
+                    actuallyFrontmost = true
+                    break
+                }
+                usleep(25_000)
+            }
+        }
         return [
             "ok": true,
             "action": "launch",
-            "activated": activate,
-            "pid": launched?.processIdentifier ?? 0,
+            "activated": activate ? actuallyFrontmost : false,
+            "verified": !activate || actuallyFrontmost,
+            "pid": launchedPid,
             "bundleId": launched?.bundleIdentifier ?? (resolvedBid ?? ""),
             "appName": launched?.localizedName ?? targetURL.deletingPathExtension().lastPathComponent,
         ]

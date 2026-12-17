@@ -1,4 +1,4 @@
-# NullG（`v1.0.0`）
+# NullG（`v1.0.1`）
 
 **面向 Google Antigravity 与标准 MCP Agent 的零抢鼠、fail-closed 后台 Computer Use 套件。**
 
@@ -150,14 +150,14 @@ flowchart TD
 
 ---
 
-## 模块目录结构（`v1.0.0`）
+## 模块目录结构（`v1.0.1`）
 
 - `packages/chrome-bridge/`：`hub.mjs`、`mcp_server.mjs`、`ocr_client.mjs`（常驻 Apple Vision `ocr_worker` 客户端）、`native_host.mjs`（32-bit LE Native Messaging）、`narrow_tools.mjs`（上传校验/隔离拷贝与脱敏）、`reload_manager.mjs`、`profile_router.mjs`、`snapshot_registry.mjs`、`snapshot_diff.mjs`、`content_security.mjs`、`config.mjs`、`ws_server.mjs`。
 - `packages/computer-use/Sources/`：原生 Swift MCP（`main.swift` + `mcp/*.swift` + `ocr_worker.swift` + `sck_helper.swift` + `ocr_helper.swift`）。
 - `packages/core-proxy/`：`mcp_proxy.mjs`（24 工具零依赖核心代理）。
 - `chrome-extension/`（MV3 原生 ES 模块，零构建步骤）：`background.js`、`dom_injected.js`、`diagnostics_helpers.js`、`reload_storage.js`、`snapshot_frames.js`、`popup.html`、`popup.js`、`offscreen.html`、`offscreen.js`、`icons/`。
 - `scripts/`：`install.mjs`（macOS 全量或 `--chrome-only` 跨平台）、`register_native_host.mjs`（macOS/Linux/Windows 注册表 + `--verify`/`--uninstall`）、`build_cws_package.mjs`、`export_oss_snapshot.mjs`、`reload_extension.mjs`。
-- `tests/`：`verify_all.mjs` + `tests/suites/` 下 10 个测试套件（含 `v180_parity.mjs`）。
+- `tests/`：`verify_all.mjs` + `tests/suites/` 下 11 个测试套件（含 `v180_parity.mjs` 与 `v101_hardening.mjs`）。
 
 ---
 

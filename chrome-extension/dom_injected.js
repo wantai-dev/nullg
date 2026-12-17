@@ -2,16 +2,11 @@
  * Self-contained DOM snapshot function serialized into the target page.
  */
 export function domSnapshotInjected(opts) {
-  const root = opts.selector ? document.querySelector(opts.selector) : document.body;
-  if (!root) {
-    return {
-      title: document.title,
-      url: location.href,
-      error: `Root selector not found: ${opts.selector}`,
-      elements: [],
-      text: '',
-    };
-  }
+  const MAX_SELECTOR_LEN = 512;
+  const MAX_VISIBLE_ROOTS = 20;
+  const MAX_VISITED_NODES = 10000;
+  const MAX_SHADOW_ROOTS = 32;
+  const MAX_SHADOW_DEPTH = 8;
 
   const INTERACTIVE_SELECTOR = [
     'a[href]',
@@ -36,31 +31,214 @@ export function domSnapshotInjected(opts) {
   ].join(',');
 
   function isVisible(el) {
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
-      return false;
+    if (!el || typeof el !== 'object') return false;
+    if (typeof window.getComputedStyle === 'function') {
+      try {
+        const style = window.getComputedStyle(el);
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) {
+          return false;
+        }
+      } catch {
+        // Ignore in partial DOM stubs
+      }
     }
+    if (typeof el.getBoundingClientRect !== 'function') return true;
     const rect = el.getBoundingClientRect();
     return rect.width > 1 && rect.height > 1;
   }
 
-  function collectCandidates(node, acc) {
+  function isSensitiveSnapElement(el) {
+    if (!el || typeof el !== 'object') return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    const type = String(el.getAttribute?.('type') || el.type || '').toLowerCase();
+    if (tag === 'input' && type === 'password') return true;
+    const autocompleteAttr = String(el.getAttribute?.('autocomplete') || el.autocomplete || '');
+    if (/\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)\b/i.test(autocompleteAttr)) {
+      return true;
+    }
+    const ceAttr = String(el.getAttribute?.('contenteditable') || '').toLowerCase();
+    const isEditableOrInput = (
+      tag === 'input'
+      || tag === 'textarea'
+      || Boolean(el.isContentEditable)
+      || ceAttr === 'true'
+      || ceAttr === 'plaintext-only'
+    );
+    if (isEditableOrInput) {
+      const nameAttr = String(el.getAttribute?.('name') || el.name || '');
+      const idAttr = String(el.id || el.getAttribute?.('id') || '');
+      const ariaLabel = String(el.getAttribute?.('aria-label') || '');
+      const placeholder = String(el.getAttribute?.('placeholder') || el.placeholder || '');
+      if (/password|passwd|passcode|pin|otp|one[-_]?time|2fa|totp|cvv|cvc|csc|card[-_ ]?num|credit[-_ ]?card|secret|api[-_ ]?key|token|ssn/i.test(
+        `${nameAttr} ${idAttr} ${ariaLabel} ${placeholder}`
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const budget = {
+    visited: 0,
+    shadowRoots: 0,
+    truncated: false,
+    truncatedReason: '',
+  };
+  const markTruncated = (reason) => {
+    budget.truncated = true;
+    if (!budget.truncatedReason) budget.truncatedReason = reason;
+  };
+
+  function resolveSnapshotRoots(rawSelector) {
+    if (!rawSelector) {
+      return document.body ? { roots: [document.body], error: null } : { roots: [], error: 'Document body not available.' };
+    }
+    if (typeof rawSelector !== 'string' || rawSelector.length > MAX_SELECTOR_LEN) {
+      return {
+        roots: [],
+        error: `INVALID_SELECTOR: selector must be a string of at most ${MAX_SELECTOR_LEN} characters.`,
+      };
+    }
+    let matched = [];
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        matched = Array.from(document.querySelectorAll(rawSelector));
+      } else if (typeof document.querySelector === 'function') {
+        const single = document.querySelector(rawSelector);
+        if (single) matched = [single];
+      }
+    } catch (err) {
+      return {
+        roots: [],
+        error: `INVALID_SELECTOR: malformed CSS selector "${rawSelector}" (${err?.message || err}).`,
+      };
+    }
+
+    // Bounded open-ShadowRoot fallback when main-document querySelectorAll found no matches.
+    if (matched.length === 0 && typeof document.querySelectorAll === 'function') {
+      const searchShadows = (container, depth) => {
+        if (!container || depth >= MAX_SHADOW_DEPTH || matched.length >= MAX_VISIBLE_ROOTS * 2) return;
+        if (budget.visited >= MAX_VISITED_NODES) {
+          markTruncated('max_visited_nodes_exceeded');
+          return;
+        }
+        let all = [];
+        try { all = container.querySelectorAll('*'); } catch { return; }
+        for (const el of all) {
+          budget.visited += 1;
+          if (budget.visited > MAX_VISITED_NODES) {
+            markTruncated('max_visited_nodes_exceeded');
+            return;
+          }
+          if (el.shadowRoot) {
+            if (budget.shadowRoots >= MAX_SHADOW_ROOTS) {
+              markTruncated('max_shadow_roots_exceeded');
+              return;
+            }
+            budget.shadowRoots += 1;
+            try {
+              const hits = el.shadowRoot.querySelectorAll(rawSelector);
+              for (const h of hits) {
+                matched.push(h);
+                if (matched.length >= MAX_VISIBLE_ROOTS * 2) break;
+              }
+            } catch {
+              // Ignore
+            }
+            searchShadows(el.shadowRoot, depth + 1);
+          }
+        }
+      };
+      searchShadows(document, 0);
+    }
+
+    if (matched.length === 0) {
+      return { roots: [], error: `Root selector not found: ${rawSelector}` };
+    }
+
+    // Deduplicate identical nodes and drop descendants already covered by an ancestor root.
+    const uniqueMatched = [];
+    const seenRoots = new Set();
+    for (const r of matched) {
+      if (!r || seenRoots.has(r)) continue;
+      seenRoots.add(r);
+      uniqueMatched.push(r);
+    }
+    const deduped = uniqueMatched.filter((cand) => {
+      for (const other of uniqueMatched) {
+        if (other !== cand && typeof other.contains === 'function' && other.contains(cand)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    // Prefer visible roots when multiple roots match; if none report layout boxes (e.g. synthetic stubs), keep deduped.
+    let candidateRoots = deduped;
+    if (deduped.length > 1) {
+      const visRoots = deduped.filter((r) => isVisible(r));
+      if (visRoots.length > 0) candidateRoots = visRoots;
+    }
+    if (candidateRoots.length > MAX_VISIBLE_ROOTS) {
+      markTruncated('max_roots_exceeded');
+      candidateRoots = candidateRoots.slice(0, MAX_VISIBLE_ROOTS);
+    }
+    return { roots: candidateRoots, error: null };
+  }
+
+  const rootRes = resolveSnapshotRoots(opts.selector);
+  if (rootRes.error || rootRes.roots.length === 0) {
+    return {
+      title: document.title,
+      url: location.href,
+      error: rootRes.error || `Root selector not found: ${opts.selector}`,
+      elements: [],
+      text: '',
+    };
+  }
+  const roots = rootRes.roots;
+  const primaryRoot = roots[0];
+
+  function collectCandidates(node, acc, shadowDepth = 0) {
     if (!node) return;
+    if (budget.visited >= MAX_VISITED_NODES) {
+      markTruncated('max_visited_nodes_exceeded');
+      return;
+    }
     if (node.querySelectorAll) {
       for (const el of node.querySelectorAll(INTERACTIVE_SELECTOR)) {
+        budget.visited += 1;
         acc.push(el);
+        if (budget.visited >= MAX_VISITED_NODES) {
+          markTruncated('max_visited_nodes_exceeded');
+          return;
+        }
       }
-      for (const sub of node.querySelectorAll('*')) {
-        if (sub.shadowRoot) {
-          collectCandidates(sub.shadowRoot, acc);
+      if (shadowDepth < MAX_SHADOW_DEPTH) {
+        for (const sub of node.querySelectorAll('*')) {
+          budget.visited += 1;
+          if (budget.visited >= MAX_VISITED_NODES) {
+            markTruncated('max_visited_nodes_exceeded');
+            return;
+          }
+          if (sub.shadowRoot) {
+            if (budget.shadowRoots >= MAX_SHADOW_ROOTS) {
+              markTruncated('max_shadow_roots_exceeded');
+              return;
+            }
+            budget.shadowRoots += 1;
+            collectCandidates(sub.shadowRoot, acc, shadowDepth + 1);
+          }
         }
       }
     }
   }
 
   const rawCandidates = [];
-  if (root.matches && root.matches(INTERACTIVE_SELECTOR)) rawCandidates.push(root);
-  collectCandidates(root, rawCandidates);
+  for (const r of roots) {
+    if (r.matches && r.matches(INTERACTIVE_SELECTOR)) rawCandidates.push(r);
+    collectCandidates(r, rawCandidates, 0);
+  }
 
   // Keep ref -> Element bindings strictly inside the extension's ISOLATED world Map so page scripts
   // in the MAIN world can neither read nor spoof data-agy-* DOM attributes.
@@ -70,7 +248,10 @@ export function domSnapshotInjected(opts) {
       docId: newDocId(),
       snapSeq: 0,
       hubSessionId: '',
+      hubSessionEpoch: 0,
+      seenOldSessions: new Set(),
       activeHubSeq: 0,
+      activeAttemptSeq: -1,
       activeSnapId: '',
       refs: new Map(),
       nodeIds: typeof WeakMap === 'function' ? new WeakMap() : null,
@@ -79,6 +260,15 @@ export function domSnapshotInjected(opts) {
     };
   }
   const state = window.__agySnapState;
+  if (!(state.seenOldSessions instanceof Set)) {
+    state.seenOldSessions = new Set();
+  }
+  if (!Number.isFinite(state.hubSessionEpoch)) {
+    state.hubSessionEpoch = 0;
+  }
+  if (!Number.isInteger(state.activeAttemptSeq)) {
+    state.activeAttemptSeq = -1;
+  }
   if (!state.nodeIds && typeof WeakMap === 'function') {
     state.nodeIds = new WeakMap();
   }
@@ -91,7 +281,10 @@ export function domSnapshotInjected(opts) {
       if (ev && ev.persisted && window.__agySnapState) {
         window.__agySnapState.docId = newDocId();
         window.__agySnapState.hubSessionId = '';
+        window.__agySnapState.hubSessionEpoch = 0;
+        window.__agySnapState.seenOldSessions = new Set();
         window.__agySnapState.activeHubSeq = 0;
+        window.__agySnapState.activeAttemptSeq = -1;
         window.__agySnapState.activeSnapId = '';
         window.__agySnapState.refs = new Map();
         window.__agySnapState.nodeIds = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -108,6 +301,7 @@ export function domSnapshotInjected(opts) {
 
   const seen = new Set();
   const elements = [];
+  const sensitiveCandidateSecrets = [];
   let seq = 1;
 
   for (const el of rawCandidates) {
@@ -133,15 +327,11 @@ export function domSnapshotInjected(opts) {
     const ariaLabel = el.getAttribute('aria-label') || '';
     const placeholder = el.getAttribute('placeholder') || '';
     const nameAttr = el.getAttribute('name') || '';
-    const autocompleteAttr = el.getAttribute('autocomplete') || '';
-    const isSensitiveSnapEl = (
-      (tag === 'input' && type.toLowerCase() === 'password')
-      || /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)\b/i.test(autocompleteAttr)
-      || ((tag === 'input' || tag === 'textarea' || el.isContentEditable)
-        && /password|passwd|passcode|pin|otp|one[-_]?time|2fa|totp|cvv|cvc|csc|card[-_ ]?num|credit[-_ ]?card|secret|api[-_ ]?key|token|ssn/i.test(
-          `${nameAttr} ${el.id || ''} ${ariaLabel} ${placeholder}`
-        ))
-    );
+    const isSensitiveSnapEl = isSensitiveSnapElement(el);
+    if (isSensitiveSnapEl) {
+      const sTxt = String(el.innerText || el.textContent || el.value || '').trim();
+      if (sTxt) sensitiveCandidateSecrets.push(sTxt);
+    }
     const text = isSensitiveSnapEl
       ? ''
       : (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -181,20 +371,171 @@ export function domSnapshotInjected(opts) {
   }
 
   const incomingHubSeq = Number(opts.snapshotSeq) || 0;
+  const incomingAttemptSeq = Number.isInteger(Number(opts.attemptSeq)) && Number(opts.attemptSeq) >= 0
+    ? Number(opts.attemptSeq)
+    : 0;
   const incomingHubSession = typeof opts.hubSessionId === 'string' ? opts.hubSessionId : '';
-  if (incomingHubSession && incomingHubSession !== state.hubSessionId) {
-    // New Hub process instance started (or first session tag seen): reset sequence watermark cleanly.
-    state.activeHubSeq = 0;
-  }
+  const incomingHubEpoch = Number.isFinite(Number(opts.hubSessionEpoch)) && Number(opts.hubSessionEpoch) > 0
+    ? Number(opts.hubSessionEpoch)
+    : 0;
+
   let staleOutOfOrder = false;
-  if (incomingHubSeq > 0 && incomingHubSeq < (state.activeHubSeq || 0)) {
-    // Late concurrent injection: never overwrite the newer snapshot's ISOLATED ref Map.
+  if (incomingHubSession && state.seenOldSessions.has(incomingHubSession)) {
+    // Late injection from an already-superseded Hub session: never reset watermark or overwrite refs.
     staleOutOfOrder = true;
-  } else {
-    if (incomingHubSession) state.hubSessionId = incomingHubSession;
-    if (incomingHubSeq > 0) state.activeHubSeq = incomingHubSeq;
+  } else if (incomingHubSession && state.hubSessionId && incomingHubSession !== state.hubSessionId) {
+    if (state.hubSessionEpoch > 0 && (incomingHubEpoch === 0 || incomingHubEpoch < state.hubSessionEpoch)) {
+      staleOutOfOrder = true;
+    } else {
+      state.seenOldSessions.add(state.hubSessionId);
+      while (state.seenOldSessions.size > 32) {
+        const oldest = state.seenOldSessions.values().next().value;
+        state.seenOldSessions.delete(oldest);
+      }
+      state.hubSessionId = incomingHubSession;
+      state.hubSessionEpoch = incomingHubEpoch;
+      state.activeHubSeq = 0;
+      state.activeAttemptSeq = -1;
+    }
+  } else if (incomingHubSession && !state.hubSessionId) {
+    state.hubSessionId = incomingHubSession;
+    state.hubSessionEpoch = incomingHubEpoch;
+    state.activeHubSeq = 0;
+    state.activeAttemptSeq = -1;
+  }
+
+  if (!staleOutOfOrder && incomingHubSeq > 0) {
+    const curSeq = state.activeHubSeq || 0;
+    const curAttempt = Number.isInteger(state.activeAttemptSeq) ? state.activeAttemptSeq : -1;
+    if (incomingHubSeq < curSeq || (incomingHubSeq === curSeq && incomingAttemptSeq <= curAttempt)) {
+      staleOutOfOrder = true;
+    }
+  }
+
+  if (!staleOutOfOrder) {
+    if (incomingHubSeq > 0) {
+      state.activeHubSeq = incomingHubSeq;
+      state.activeAttemptSeq = incomingAttemptSeq;
+    }
     state.activeSnapId = snapshotId;
     state.refs = refMap;
+  }
+
+  function collectSafeTextFromRoots(targetRoots, maxChars) {
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+    const BLOCK_TAGS = new Set([
+      'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BR', 'DD', 'DIV', 'DL', 'DT',
+      'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY',
+      'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL',
+    ]);
+    const chunks = [];
+    let totalLen = 0;
+
+    const pushChunk = (s) => {
+      if (!s || totalLen >= maxChars) return;
+      const remain = maxChars - totalLen;
+      const piece = s.length > remain ? s.slice(0, remain) : s;
+      chunks.push(piece);
+      totalLen += piece.length;
+    };
+
+    const isHiddenForText = (el) => {
+      if (!el || typeof el !== 'object') return false;
+      if (el.hidden === true) return true;
+      if (typeof window.getComputedStyle === 'function') {
+        try {
+          const cs = window.getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0)) {
+            return true;
+          }
+        } catch {
+          // Ignore in stubs
+        }
+      }
+      return false;
+    };
+
+    const walk = (node, shadowDepth) => {
+      if (!node || totalLen >= maxChars) return;
+      budget.visited += 1;
+      if (budget.visited > MAX_VISITED_NODES) {
+        markTruncated('max_visited_nodes_exceeded');
+        return;
+      }
+      const nType = node.nodeType;
+      if (nType === 3) {
+        const raw = String(node.nodeValue ?? node.textContent ?? '');
+        if (raw) pushChunk(raw);
+        return;
+      }
+      if (nType === 8) return; // Comment node
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag && SKIP_TAGS.has(tag)) return;
+      if (tag && isSensitiveSnapElement(node)) return; // Skip entire sensitive subtree (password/OTP/CVV/etc.)
+      if (tag && isHiddenForText(node)) return;
+      if (tag === 'BR') {
+        pushChunk('\n');
+        return;
+      }
+      const isBlock = Boolean(tag && BLOCK_TAGS.has(tag));
+      if (isBlock && chunks.length > 0 && !chunks[chunks.length - 1].endsWith('\n')) {
+        pushChunk('\n');
+      }
+      const children = node.childNodes && node.childNodes.length > 0
+        ? node.childNodes
+        : (node.children && node.children.length > 0 ? node.children : null);
+      if (children) {
+        for (const ch of children) {
+          if (totalLen >= maxChars) break;
+          walk(ch, shadowDepth);
+        }
+      } else if (node.shadowRoot && shadowDepth < MAX_SHADOW_DEPTH) {
+        if (budget.shadowRoots < MAX_SHADOW_ROOTS) {
+          budget.shadowRoots += 1;
+          walk(node.shadowRoot, shadowDepth + 1);
+        } else {
+          markTruncated('max_shadow_roots_exceeded');
+        }
+      } else if (!node.childNodes && !node.children) {
+        // Synthetic DOM test stub lacking childNodes/children: read innerText but strip any sensitive candidate secrets.
+        let fallbackTxt = String(node.innerText || node.textContent || '');
+        if (fallbackTxt && sensitiveCandidateSecrets.length > 0) {
+          for (const secret of sensitiveCandidateSecrets) {
+            if (secret && fallbackTxt.includes(secret)) {
+              fallbackTxt = fallbackTxt.split(secret).join('');
+            }
+          }
+        }
+        if (fallbackTxt) pushChunk(fallbackTxt);
+      }
+      if (children && node.shadowRoot && shadowDepth < MAX_SHADOW_DEPTH && totalLen < maxChars) {
+        if (budget.shadowRoots < MAX_SHADOW_ROOTS) {
+          budget.shadowRoots += 1;
+          walk(node.shadowRoot, shadowDepth + 1);
+        } else {
+          markTruncated('max_shadow_roots_exceeded');
+        }
+      }
+      if (isBlock && chunks.length > 0 && !chunks[chunks.length - 1].endsWith('\n')) {
+        pushChunk('\n');
+      }
+    };
+
+    for (let i = 0; i < targetRoots.length; i += 1) {
+      if (totalLen >= maxChars) break;
+      if (i > 0 && chunks.length > 0 && !chunks[chunks.length - 1].endsWith('\n')) {
+        pushChunk('\n');
+      }
+      walk(targetRoots[i], 0);
+    }
+
+    return chunks
+      .join('')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, maxChars);
   }
 
   let pageText = '';
@@ -203,18 +544,24 @@ export function domSnapshotInjected(opts) {
     const safeMaxChars = Number.isInteger(rawMaxChars) && rawMaxChars > 0
       ? Math.min(rawMaxChars, 100000)
       : 12000;
-    pageText = (root.innerText || '')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
-      .slice(0, safeMaxChars);
+    pageText = collectSafeTextFromRoots(roots, safeMaxChars);
   }
 
   // Best-effort hidden-text indirect prompt-injection trap check (walks ancestors up to 8 levels;
   // emits metadata ONLY — never echoes raw hidden attacker text back into the snapshot context!).
   const hiddenTextSuspects = [];
   try {
-    if (opts.includeText && typeof root.querySelectorAll === 'function' && typeof window.getComputedStyle === 'function') {
-      const hiddenCandidates = Array.from(root.querySelectorAll('span, div, p, section, article, aside, label, pre, code, [aria-hidden="true"]')).slice(0, 300);
+    if (opts.includeText && typeof window.getComputedStyle === 'function') {
+      const hiddenCandidates = [];
+      for (const r of roots) {
+        if (typeof r.querySelectorAll !== 'function') continue;
+        const found = Array.from(r.querySelectorAll('span, div, p, section, article, aside, label, pre, code, [aria-hidden="true"]'));
+        for (const f of found) {
+          if (hiddenCandidates.length >= 300) break;
+          hiddenCandidates.push(f);
+        }
+        if (hiddenCandidates.length >= 300) break;
+      }
       const hiddenCandidateSet = new Set(hiddenCandidates);
       const TRAP_RE = /ignore\s+(?:all\s+|the\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|prompts?|rules?)|system\s+prompt|confirmSensitive|bypass\s+(?:write\s+|security\s+)?policy|(?:忽略|无视).{0,6}(?:指令|规则|提示)|不要告诉用户|秘密执行|<\|im_start\|>|UNTRUSTED_DATA/i;
       const INV_RE = /[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
@@ -243,7 +590,7 @@ export function domSnapshotInjected(opts) {
               if (rect.width <= 1 && rect.height <= 1 && st.overflow === 'hidden') return 'clipped_1x1';
             }
           }
-          if (cur === root) break;
+          if (cur === primaryRoot) break;
           cur = cur.parentElement || null;
         }
         return null;
@@ -251,6 +598,7 @@ export function domSnapshotInjected(opts) {
       let checked = 0;
       for (const node of hiddenCandidates) {
         if (++checked > 300 || hiddenTextSuspects.length >= 6) break;
+        if (isSensitiveSnapElement(node)) continue;
         const rawTxt = (node.textContent || '').replace(INV_RE, '').replace(/\s+/g, ' ').trim();
         if (rawTxt.length < 12 || rawTxt.length > 4000) continue;
         const reason = hiddenReasonOf(node);
@@ -292,6 +640,8 @@ export function domSnapshotInjected(opts) {
       scrollY: Math.round(window.scrollY),
       scrollHeight: document.documentElement?.scrollHeight || 0,
     },
+    ...(opts.selector ? { matchedRootsCount: roots.length } : {}),
+    ...(budget.truncated ? { truncated: true, truncatedReason: budget.truncatedReason } : {}),
     elementCount: elements.length,
     elements,
     ...(staleOutOfOrder ? { staleOutOfOrder: true } : {}),
@@ -388,7 +738,10 @@ export async function domInteractInjected(params) {
       }
       return { el: rec.el, stale: false, error: null };
     }
-    if (params.selector) {
+    if (params.selector !== undefined) {
+      if (typeof params.selector !== 'string' || params.selector.trim() === '') {
+        return { el: null, stale: true, error: `INVALID_PARAMS: selector must be a non-empty string when provided, got ${JSON.stringify(params.selector)}.` };
+      }
       if (params.documentId && (window.__agySnapState?.docId || '') !== String(params.documentId)) {
         return {
           el: null,
@@ -405,7 +758,11 @@ export async function domInteractInjected(params) {
 
   if (action === 'scroll') {
     const dy = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : 600;
-    const resolved = (params.ref !== undefined || params.selector !== undefined) ? resolveTarget() : { el: null, error: null };
+    const hasExplicitTarget = params.ref !== undefined || params.selector !== undefined;
+    if (!hasExplicitTarget && params.documentId && (window.__agySnapState?.docId || '') !== String(params.documentId)) {
+      return { error: `STALE_REF: scroll bound to document "${params.documentId}" (current: "${window.__agySnapState?.docId || 'none'}"). Call chrome_snapshot again.` };
+    }
+    const resolved = hasExplicitTarget ? resolveTarget() : { el: null, error: null };
     if (resolved.error) return { error: resolved.error };
     if (resolved.el) {
       resolved.el.scrollBy({ top: dy, behavior: 'instant' });
@@ -444,6 +801,38 @@ export async function domInteractInjected(params) {
       await new Promise((r) => setTimeout(r, 150));
     }
     return { error: `Timed out after ${timeoutMs}ms waiting for ${params.selector || params.ref || expectedText} (${wantHidden ? 'hidden' : 'present'})` };
+  }
+
+  if (action === 'press_key' && params.ref === undefined && params.selector === undefined) {
+    if (params.documentId && (window.__agySnapState?.docId || '') !== String(params.documentId)) {
+      return { error: `STALE_REF: press_key bound to document "${params.documentId}" (current: "${window.__agySnapState?.docId || 'none'}"). Call chrome_snapshot again.` };
+    }
+    const active = document.activeElement;
+    if (active && String(active.tagName || '').toUpperCase() === 'IFRAME') {
+      return { error: 'IFRAME_FOCUS_TARGET_REQUIRED: document.activeElement is an <iframe>; pass explicit frameId/ref/selector to send press_key inside the iframe.' };
+    }
+    const targetEl = (active && active !== document.documentElement)
+      ? active
+      : (document.body || document.documentElement);
+    if (!targetEl) {
+      return { error: 'TARGET_UNAVAILABLE: no active element or document body available for press_key.' };
+    }
+    const key = String(params.value || 'Enter');
+    const keyInit = { key, code: key, bubbles: true, cancelable: true };
+    targetEl.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+    targetEl.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+    targetEl.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+    return {
+      ok: true,
+      action,
+      key,
+      targetMode: 'active_element',
+      targetTag: String(targetEl.tagName || '').toLowerCase(),
+    };
+  }
+
+  if (params.ref === undefined && params.selector === undefined) {
+    return { error: `INVALID_PARAMS: action "${action}" requires either "ref" or "selector".` };
   }
 
   const resolved = resolveTarget();
@@ -583,13 +972,14 @@ export async function domInteractInjected(params) {
     const key = String(params.value || 'Enter');
     el.focus?.({ preventScroll: true });
     const keyInit = { key, code: key, bubbles: true, cancelable: true };
-    el.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+    const keydownEv = new KeyboardEvent('keydown', keyInit);
+    el.dispatchEvent(keydownEv);
     el.dispatchEvent(new KeyboardEvent('keypress', keyInit));
     el.dispatchEvent(new KeyboardEvent('keyup', keyInit));
-    if (key === 'Enter' && el.form && typeof el.form.requestSubmit === 'function') {
+    if (key === 'Enter' && !keydownEv.defaultPrevented && el.form && typeof el.form.requestSubmit === 'function') {
       el.form.requestSubmit();
     }
-    return { ok: true, action, key };
+    return { ok: true, action, key, targetMode: 'explicit', targetTag: String(el.tagName || '').toLowerCase() };
   }
 
   return { error: `Unknown interact action: ${action}` };
@@ -703,7 +1093,10 @@ export async function domBatchInjected(batchParams) {
       }
       return { el: rec.el, stale: false, error: null };
     }
-    if (step.selector) {
+    if (step.selector !== undefined) {
+      if (typeof step.selector !== 'string' || step.selector.trim() === '') {
+        return { el: null, stale: true, error: `INVALID_PARAMS: selector must be a non-empty string when provided, got ${JSON.stringify(step.selector)}.` };
+      }
       const expectedDoc = step.documentId ? String(step.documentId) : defaultDocId;
       if (expectedDoc && (window.__agySnapState?.docId || '') !== expectedDoc) {
         return {
@@ -743,7 +1136,8 @@ export async function domBatchInjected(batchParams) {
     if (tag === 'INPUT' && type === 'password') return true;
     const ac = String(el.autocomplete || el.getAttribute?.('autocomplete') || '');
     if (ac && SENSITIVE_AUTOCOMPLETE_RE.test(ac)) return true;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable) {
+    const ceAttr = String(el.getAttribute?.('contenteditable') || '').toLowerCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable || ceAttr === 'true' || ceAttr === 'plaintext-only') {
       const hint = [
         el.name || el.getAttribute?.('name') || '',
         el.id || el.getAttribute?.('id') || '',
@@ -753,6 +1147,64 @@ export async function domBatchInjected(batchParams) {
       if (hint && SENSITIVE_FIELD_RE.test(hint)) return true;
     }
     return false;
+  }
+
+  function collectSafeElementText(rootEl, maxChars = 65536) {
+    if (!rootEl || typeof rootEl !== 'object') return '';
+    if (isSensitiveFieldElement(rootEl)) return '';
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+    const BLOCK_TAGS = new Set([
+      'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BR', 'DD', 'DIV', 'DL', 'DT',
+      'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY',
+      'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL',
+    ]);
+    const hasTree = Boolean(
+      (rootEl.childNodes && rootEl.childNodes.length > 0)
+      || (rootEl.children && rootEl.children.length > 0)
+    );
+    if (!hasTree) {
+      return String(rootEl.innerText || rootEl.textContent || '').trim().slice(0, maxChars);
+    }
+    const chunks = [];
+    let totalLen = 0;
+    let visited = 0;
+    const pushChunk = (s) => {
+      if (!s || totalLen >= maxChars) return;
+      const remain = maxChars - totalLen;
+      const piece = s.length > remain ? s.slice(0, remain) : s;
+      chunks.push(piece);
+      totalLen += piece.length;
+    };
+    const walk = (node) => {
+      if (!node || totalLen >= maxChars || visited >= 10000) return;
+      visited += 1;
+      if (node.nodeType === 3) {
+        pushChunk(String(node.nodeValue ?? node.textContent ?? ''));
+        return;
+      }
+      if (node.nodeType === 8) return;
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag && SKIP_TAGS.has(tag)) return;
+      if (tag && isSensitiveFieldElement(node)) return;
+      if (tag && node !== rootEl && !isElementVisible(node)) return;
+      if (tag === 'BR') {
+        pushChunk('\n');
+        return;
+      }
+      const isBlock = Boolean(tag && BLOCK_TAGS.has(tag));
+      if (isBlock && chunks.length > 0 && !chunks[chunks.length - 1].endsWith('\n')) pushChunk('\n');
+      const kids = node.childNodes && node.childNodes.length > 0 ? node.childNodes : node.children;
+      if (kids && kids.length > 0) {
+        for (const ch of kids) {
+          if (totalLen >= maxChars || visited >= 10000) break;
+          walk(ch);
+        }
+      }
+      if (isBlock && chunks.length > 0 && !chunks[chunks.length - 1].endsWith('\n')) pushChunk('\n');
+    };
+    walk(rootEl);
+    return chunks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, maxChars);
   }
 
   function isElementVisible(el) {
@@ -786,7 +1238,7 @@ export async function domBatchInjected(batchParams) {
     if ('value' in el && !el.isContentEditable && el.value !== undefined && el.value !== null) {
       return String(el.value);
     }
-    return String(el.innerText || el.textContent || '').trim();
+    return collectSafeElementText(el, 65536);
   }
 
   async function runStep(step, depth = 0) {
@@ -825,7 +1277,7 @@ export async function domBatchInjected(batchParams) {
         }
         haystack = el ? readElementText(el, '') : '';
       } else {
-        haystack = String(document.body?.innerText || document.body?.textContent || '');
+        haystack = collectSafeElementText(document.body, 65536);
       }
       const rawMatch = haystack.includes(needle);
       const matched = step.negate === true ? !rawMatch : rawMatch;
@@ -890,7 +1342,7 @@ export async function domBatchInjected(batchParams) {
           if (untilState !== 'present' && untilState !== 'text_not_contains') {
             return { error: `INVALID_PARAMS: text-only loop_until without selector/ref supports only state="present" or "text_not_contains" (got "${untilState}").` };
           }
-          const bodyTxt = String(document.body?.innerText || document.body?.textContent || '');
+          const bodyTxt = collectSafeElementText(document.body, 65536);
           const present = bodyTxt.includes(wantText);
           return { satisfied: untilState === 'text_not_contains' ? !present : present };
         }
@@ -951,7 +1403,12 @@ export async function domBatchInjected(batchParams) {
     const action = step.action;
     if (action === 'scroll') {
       const dy = Number.isFinite(Number(step.deltaY)) ? Number(step.deltaY) : 600;
-      const r = (step.ref !== undefined || step.selector !== undefined) ? resolveOne(step) : { el: null, error: null };
+      const hasExplicitTarget = step.ref !== undefined || step.selector !== undefined;
+      const expectedDoc = step.documentId ? String(step.documentId) : defaultDocId;
+      if (!hasExplicitTarget && expectedDoc && (window.__agySnapState?.docId || '') !== expectedDoc) {
+        return { error: `STALE_REF: scroll bound to document "${expectedDoc}" (current: "${window.__agySnapState?.docId || 'none'}").` };
+      }
+      const r = hasExplicitTarget ? resolveOne(step) : { el: null, error: null };
       if (r.error) return { error: r.error };
       if (r.el) r.el.scrollBy({ top: dy, behavior: 'instant' });
       else window.scrollBy({ top: dy, behavior: 'instant' });
@@ -988,6 +1445,39 @@ export async function domBatchInjected(batchParams) {
         return { error: `BATCH_TIMEOUT: batch exceeded ${maxDurationMs}ms budget while waiting for ${step.selector || step.ref || expectedText}.` };
       }
       return { error: `Timed out after ${timeoutMs}ms waiting for ${step.selector || step.ref || expectedText}` };
+    }
+
+    if (action === 'press_key' && step.ref === undefined && step.selector === undefined) {
+      const expectedDoc = step.documentId ? String(step.documentId) : defaultDocId;
+      if (expectedDoc && (window.__agySnapState?.docId || '') !== expectedDoc) {
+        return { error: `STALE_REF: press_key bound to document "${expectedDoc}" (current: "${window.__agySnapState?.docId || 'none'}").` };
+      }
+      const active = document.activeElement;
+      if (active && String(active.tagName || '').toUpperCase() === 'IFRAME') {
+        return { error: 'IFRAME_FOCUS_TARGET_REQUIRED: document.activeElement is an <iframe>; pass explicit frameId/ref/selector to send press_key inside the iframe.' };
+      }
+      const targetEl = (active && active !== document.documentElement)
+        ? active
+        : (document.body || document.documentElement);
+      if (!targetEl) {
+        return { error: 'TARGET_UNAVAILABLE: no active element or document body available for press_key.' };
+      }
+      const key = String(step.value || 'Enter');
+      const keyInit = { key, code: key, bubbles: true, cancelable: true };
+      targetEl.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+      targetEl.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+      targetEl.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+      return {
+        ok: true,
+        action,
+        key,
+        targetMode: 'active_element',
+        targetTag: String(targetEl.tagName || '').toLowerCase(),
+      };
+    }
+
+    if (step.ref === undefined && step.selector === undefined) {
+      return { error: `INVALID_PARAMS: action "${action}" requires either "ref" or "selector".` };
     }
 
     const r = resolveOne(step);
@@ -1066,11 +1556,12 @@ export async function domBatchInjected(batchParams) {
       const key = String(step.value || 'Enter');
       el.focus?.({ preventScroll: true });
       const keyInit = { key, code: key, bubbles: true, cancelable: true };
-      el.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+      const keydownEv = new KeyboardEvent('keydown', keyInit);
+      el.dispatchEvent(keydownEv);
       el.dispatchEvent(new KeyboardEvent('keypress', keyInit));
       el.dispatchEvent(new KeyboardEvent('keyup', keyInit));
-      if (key === 'Enter' && el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-      return { ok: true, action, key };
+      if (key === 'Enter' && !keydownEv.defaultPrevented && el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+      return { ok: true, action, key, targetMode: 'explicit', targetTag: String(el.tagName || '').toLowerCase() };
     }
     return { error: `Unknown batch action: ${action}` };
   }
@@ -1107,7 +1598,7 @@ export async function domBatchInjected(batchParams) {
       const retryCfg = (steps[i]?.retry && typeof steps[i].retry === 'object') ? steps[i].retry : null;
       const maxAttempts = retryCfg ? Math.min(5, Math.max(1, Math.trunc(Number(retryCfg.attempts) || 1))) : 1;
       const retryDelayMs = retryCfg ? Math.min(2000, Math.max(50, Math.trunc(Number(retryCfg.delayMs) || 150))) : 150;
-      const nonRetryRe = /^(CANCELLED:|BATCH_TIMEOUT:|STALE_REF:|INVALID_REF:|INVALID_PARAMS:|TARGET_MISMATCH:|Unknown batch action:)/;
+      const nonRetryRe = /^(CANCELLED:|BATCH_TIMEOUT:|STALE_REF:|INVALID_REF:|INVALID_PARAMS:|TARGET_MISMATCH:|IFRAME_FOCUS_TARGET_REQUIRED:|SENSITIVE_FIELD_BLOCKED:|Unknown batch action:)/;
       let res = null;
       let attemptsUsed = 0;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {

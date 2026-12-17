@@ -560,8 +560,22 @@ func performOCR(
         if let langs = languages, !langs.isEmpty { p["languages"] = langs }
         return p
     }
-    let binTimeoutMs = envInt("AGY_OCR_BIN_TIMEOUT_MS", defaultValue: 4000, min: 500)
-    let swiftTimeoutMs = envInt("AGY_OCR_SWIFT_TIMEOUT_MS", defaultValue: 10000, min: 1000)
+    let hasExplicitBinTimeout = compatEnv("NULLG_OCR_BIN_TIMEOUT_MS", "AGY_OCR_BIN_TIMEOUT_MS") != nil
+    let binTimeoutMs: Int = {
+        if let raw = compatEnv("NULLG_OCR_BIN_TIMEOUT_MS", "AGY_OCR_BIN_TIMEOUT_MS"),
+           let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v >= 500 {
+            return v
+        }
+        return 8000
+    }()
+    let standaloneBinTimeoutMs = hasExplicitBinTimeout ? binTimeoutMs : max(binTimeoutMs, 10_000)
+    let swiftTimeoutMs: Int = {
+        if let raw = compatEnv("NULLG_OCR_SWIFT_TIMEOUT_MS", "AGY_OCR_SWIFT_TIMEOUT_MS"),
+           let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v >= 1000 {
+            return v
+        }
+        return 10000
+    }()
 
     func runRev2Only(
         workerBackend: String,
@@ -593,7 +607,7 @@ func performOCR(
         if let binPath = paths.binaryPath {
             executable = binPath
             execArgs = appendTuningArgs(commonArgs + ["2"])
-            timeoutMs = binTimeoutMs
+            timeoutMs = standaloneBinTimeoutMs
             backend = binBackend
             errPrefix = "Vision OCR \(label)"
         } else if let scriptPath = paths.scriptPath {
@@ -681,7 +695,7 @@ func performOCR(
     // Pass explicit "3" when pinned to AGY_OCR_REVISION=3 so future Vision defaults cannot silently drift.
     let primaryArgs = appendTuningArgs(pinnedRev == "3" ? (commonArgs + ["3"]) : commonArgs)
     if let binPath = paths.binaryPath {
-        let res = try runProcessWithTimeout(executable: binPath, arguments: primaryArgs, timeoutMs: binTimeoutMs, reqKey: reqKey)
+        let res = try runProcessWithTimeout(executable: binPath, arguments: primaryArgs, timeoutMs: standaloneBinTimeoutMs, reqKey: reqKey)
         if res.cancelled {
             throw NSError(domain: "agy.computer-use", code: 60, userInfo: [NSLocalizedDescriptionKey: "CANCELLED: desktop_ocr was cancelled by client."])
         }
@@ -692,7 +706,7 @@ func performOCR(
             }
             fallbackReason = [fallbackReason, "binary_invalid_json"].compactMap { $0 }.joined(separator: "; ")
         } else if res.timedOut {
-            fallbackReason = [fallbackReason, "binary_timeout_\(binTimeoutMs)ms"].compactMap { $0 }.joined(separator: "; ")
+            fallbackReason = [fallbackReason, "binary_timeout_\(standaloneBinTimeoutMs)ms"].compactMap { $0 }.joined(separator: "; ")
         } else {
             let errBrief = (String(data: res.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)
             let bReason = "binary_exit_\(res.exitCode)\(errBrief.isEmpty ? "" : ": \(errBrief)")"
@@ -730,7 +744,7 @@ func performOCR(
         if let binPath = paths.binaryPath {
             let rev2Args = appendTuningArgs(commonArgs + ["2"])
             do {
-                let rev2Res = try runProcessWithTimeout(executable: binPath, arguments: rev2Args, timeoutMs: binTimeoutMs, reqKey: reqKey)
+                let rev2Res = try runProcessWithTimeout(executable: binPath, arguments: rev2Args, timeoutMs: standaloneBinTimeoutMs, reqKey: reqKey)
                 if rev2Res.cancelled || requestTracker.isCancelled(reqKey) {
                     throw NSError(domain: "agy.computer-use", code: 60, userInfo: [NSLocalizedDescriptionKey: "CANCELLED: desktop_ocr rev2 fallback was cancelled by client."])
                 }
@@ -743,7 +757,7 @@ func performOCR(
                         workerPid: nil
                     )
                 }
-                let r2Detail = rev2Res.timedOut ? "timeout_\(binTimeoutMs)ms" : (rev2Res.exitCode != 0 ? "exit_\(rev2Res.exitCode)" : "invalid_json")
+                let r2Detail = rev2Res.timedOut ? "timeout_\(standaloneBinTimeoutMs)ms" : (rev2Res.exitCode != 0 ? "exit_\(rev2Res.exitCode)" : "invalid_json")
                 rev2ErrNote = "; rev2 fallback failed (\(r2Detail))"
             } catch let err as NSError where err.code == 60 {
                 throw err

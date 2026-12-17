@@ -1,4 +1,4 @@
-# NullG (`v1.0.0`)
+# NullG (`v1.0.1`)
 
 **Zero-hijack, fail-closed background Computer Use for real Chrome & Apple Silicon macOS** — built for **Google Antigravity** and standard MCP agents.
 
@@ -153,14 +153,14 @@ Tags distinguish **`[Measured]`** (reproduced on this machine) from **`[Public D
 
 ---
 
-## Module Layout (`v1.0.0`)
+## Module Layout (`v1.0.1`)
 
 - `packages/chrome-bridge/`: `hub.mjs`, `mcp_server.mjs`, `ocr_client.mjs` (persistent Apple Vision `ocr_worker` bridge), `native_host.mjs` (32-bit LE Native Messaging), `narrow_tools.mjs` (upload validation/staging & redaction), `reload_manager.mjs`, `profile_router.mjs`, `snapshot_registry.mjs`, `snapshot_diff.mjs`, `content_security.mjs`, `config.mjs`, `ws_server.mjs`.
 - `packages/computer-use/Sources/`: Swift MCP server (`main.swift` + modular `mcp/*.swift` + `ocr_worker.swift` + `sck_helper.swift` + `ocr_helper.swift`).
 - `packages/core-proxy/`: `mcp_proxy.mjs` (24-tool zero-dependency aggregator).
 - `chrome-extension/` (MV3 native ES modules, zero build step): `background.js`, `dom_injected.js`, `diagnostics_helpers.js`, `reload_storage.js`, `snapshot_frames.js`, `popup.html`, `popup.js`, `offscreen.html`, `offscreen.js`, `icons/`.
 - `scripts/`: `install.mjs` (macOS full or `--chrome-only` cross-platform), `register_native_host.mjs` (macOS/Linux/Windows registry + `--verify` / `--uninstall`), `build_cws_package.mjs`, `export_oss_snapshot.mjs`, `reload_extension.mjs`.
-- `tests/`: `verify_all.mjs` + 10 suites in `tests/suites/` (incl. `v180_parity.mjs`).
+- `tests/`: `verify_all.mjs` + 11 suites in `tests/suites/` (incl. `v180_parity.mjs` & `v101_hardening.mjs`).
 
 ---
 

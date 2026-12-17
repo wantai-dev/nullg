@@ -196,15 +196,19 @@ export function createSnapshotRegistry({
     let storedBytes = 0;
     let baselineSkipReason = null;
     if (baselineEntry !== undefined && baselineEntry !== null) {
-      const candidate = baselineEntry.baseline !== undefined ? baselineEntry.baseline : baselineEntry;
-      const measured = Number.isInteger(baselineEntry.byteLength) && baselineEntry.byteLength >= 0
-        ? baselineEntry.byteLength
-        : Buffer.byteLength(JSON.stringify(candidate), 'utf8');
-      if (measured > maxBaselineEntryBytes || measured > maxTotalBaselineBytes || maxBaselines <= 0) {
-        baselineSkipReason = 'baseline_too_large';
+      if (baselineEntry.baseline === undefined && typeof baselineEntry.skipReason === 'string' && baselineEntry.skipReason) {
+        baselineSkipReason = baselineEntry.skipReason;
       } else {
-        storedBaseline = candidate;
-        storedBytes = measured;
+        const candidate = baselineEntry.baseline !== undefined ? baselineEntry.baseline : baselineEntry;
+        const measured = Number.isInteger(baselineEntry.byteLength) && baselineEntry.byteLength >= 0
+          ? baselineEntry.byteLength
+          : Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+        if (measured > maxBaselineEntryBytes || measured > maxTotalBaselineBytes || maxBaselines <= 0) {
+          baselineSkipReason = 'baseline_too_large';
+        } else {
+          storedBaseline = candidate;
+          storedBytes = measured;
+        }
       }
     }
 

@@ -34,7 +34,7 @@ import { createLocalOcrClient } from './ocr_client.mjs';
 import { upgradeToWebSocket } from './ws_server.mjs';
 
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
-const HUB_VERSION = '1.0.0';
+const HUB_VERSION = '1.0.1';
 const HUB_CAPABILITIES = Object.freeze([
   'cancel_batch',
   'reload_extension',
@@ -50,6 +50,7 @@ export function createBridgeHub(options = {}) {
   const port = options.port ?? secret.port;
   const host = '127.0.0.1';
   const hubSessionId = crypto.randomUUID();
+  const hubSessionEpoch = Date.now();
 
   /** @type {Map<string, any>} */
   const browsers = new Map();
@@ -220,6 +221,29 @@ export function createBridgeHub(options = {}) {
     });
   }
 
+  function sleepCancellable(ms, signal) {
+    if (ms <= 0) return Promise.resolve();
+    if (signal?.aborted) {
+      return Promise.reject(new ExtensionCallError('ABORTED', 'Client aborted during wait.', { dispatched: false }));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new ExtensionCallError('ABORTED', 'Client aborted during wait.', { dispatched: false }));
+      };
+      const timer = setTimeout(() => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve();
+      }, ms);
+      timer.unref?.();
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
+
   async function captureTabScreenshotPayload(entry, tabId, opts = {}, _aliases = null) {
     const extParams = {
       tabId,
@@ -231,7 +255,10 @@ export function createBridgeHub(options = {}) {
       ...(opts.zoomPadding !== undefined ? { zoomPadding: opts.zoomPadding } : {}),
       ...(opts.zoomMaxWidth !== undefined ? { zoomMaxWidth: opts.zoomMaxWidth } : {}),
     };
-    const res = await callExtension(entry, 'screenshot', extParams, 25000);
+    const shotTimeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.min(25000, Math.round(opts.timeoutMs))
+      : 25000;
+    const res = await callExtension(entry, 'screenshot', extParams, shotTimeoutMs, { signal: opts.signal || null });
     if (!res || typeof res.dataUrl !== 'string') {
       throw new Error('Extension did not return screenshot image data.');
     }
@@ -262,14 +289,43 @@ export function createBridgeHub(options = {}) {
     };
   }
 
-  async function attachOptionalObservation(outObj, { entry, targetTabId, observeOpt, defaultQuietMs = 120 }) {
+  async function attachOptionalObservation(outObj, {
+    entry,
+    targetTabId,
+    observeOpt,
+    defaultQuietMs = 120,
+    signal = null,
+    deadlineEpochMs = null,
+  }) {
+    if (signal?.aborted) {
+      outObj.observationError = 'OBSERVATION_ABORTED: client cancelled before observation started.';
+      return;
+    }
     const cfg = observeOpt && typeof observeOpt === 'object' && !Array.isArray(observeOpt) ? observeOpt : {};
     const rawQuiet = cfg.waitForQuietMs !== undefined ? Number(cfg.waitForQuietMs) : defaultQuietMs;
-    const quietMs = Number.isFinite(rawQuiet) ? Math.max(0, Math.min(3000, Math.round(rawQuiet))) : defaultQuietMs;
-    if (quietMs > 0) {
-      await new Promise((r) => setTimeout(r, quietMs));
+    let quietMs = Number.isFinite(rawQuiet) ? Math.max(0, Math.min(3000, Math.round(rawQuiet))) : defaultQuietMs;
+    if (Number.isFinite(deadlineEpochMs)) {
+      const rem = deadlineEpochMs - Date.now();
+      if (rem < 1500) {
+        outObj.observationError = `OBSERVATION_BUDGET_EXHAUSTED: action completed, but only ${Math.max(0, rem)}ms remained in unified RPC budget for observe.`;
+        outObj.remainingBudgetMs = Math.max(0, rem);
+        return;
+      }
+      quietMs = Math.min(quietMs, Math.max(0, rem - 1500));
     }
     try {
+      if (quietMs > 0) {
+        await sleepCancellable(quietMs, signal);
+      }
+      if (signal?.aborted) {
+        outObj.observationError = 'OBSERVATION_ABORTED: client cancelled during observe quiet wait.';
+        return;
+      }
+      if (Number.isFinite(deadlineEpochMs) && (deadlineEpochMs - Date.now()) < 1200) {
+        outObj.observationError = `OBSERVATION_BUDGET_EXHAUSTED: action completed, but remaining budget (${Math.max(0, deadlineEpochMs - Date.now())}ms) was insufficient for snapshot.`;
+        outObj.remainingBudgetMs = Math.max(0, deadlineEpochMs - Date.now());
+        return;
+      }
       const snapParams = {
         browser: entry.browserId,
         tabId: targetTabId,
@@ -289,7 +345,7 @@ export function createBridgeHub(options = {}) {
           zoomMaxWidth: cfg.zoomMaxWidth,
         } : {}),
       };
-      const obs = await handleRpc('snapshot', snapParams, {});
+      const obs = await handleRpc('snapshot', snapParams, { signal, deadlineEpochMs });
       if (obs && typeof obs === 'object') {
         const cleanObs = { ...obs };
         if ('_inlineImage' in cleanObs) {
@@ -310,6 +366,7 @@ export function createBridgeHub(options = {}) {
   async function handleRpc(method, params = {}, rpcContext = {}) {
     const aliases = loadProfileAliases();
     const rpcSignal = rpcContext?.signal || null;
+    const rpcDeadlineEpochMs = Number.isFinite(rpcContext?.deadlineEpochMs) ? rpcContext.deadlineEpochMs : null;
 
     switch (method) {
       case 'list_browsers': {
@@ -384,13 +441,15 @@ export function createBridgeHub(options = {}) {
       }
 
       case 'open_tab': {
+        const openStartMs = Date.now();
+        const openDeadlineEpochMs = rpcDeadlineEpochMs || (openStartMs + 50000);
         const entry = resolveTargetBrowser({
           browser: params.browser,
           allowAutoSelect: browsers.size === 1,
         });
         assertBrowserNotReloading(entry.browserId);
         const { observe: observeOpt, ...extOpenParams } = params;
-        const res = await callExtension(entry, 'open_tab', extOpenParams, 20000);
+        const res = await callExtension(entry, 'open_tab', extOpenParams, 20000, { signal: rpcSignal });
         if (Array.isArray(res?.tabs)) entry.tabs = res.tabs;
         const openedTabId = Number.isInteger(res?.tabId) ? res.tabId : res?.tab?.id;
         const out = { browserId: entry.browserId, alias: getOwnProfileAlias(aliases, entry.browserId) || null, ...res };
@@ -401,6 +460,8 @@ export function createBridgeHub(options = {}) {
             aliases,
             observeOpt,
             defaultQuietMs: 0,
+            signal: rpcSignal,
+            deadlineEpochMs: openDeadlineEpochMs,
           });
         }
         return out;
@@ -431,6 +492,7 @@ export function createBridgeHub(options = {}) {
             throw new Error('RAW_CDP_DISABLED_IN_STORE_BUILD: raw chrome_cdp_command is disabled for Chrome Web Store extension sessions.');
           }
         }
+        const rpcStartMs = Date.now();
         const targetTabId = Number(params.tabId);
         let forwardParams = params;
         let snapSeq = 0;
@@ -439,6 +501,17 @@ export function createBridgeHub(options = {}) {
         let timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
           ? Math.min(rawTimeout + 5000, 600_000)
           : 35000;
+        if (method === 'eval') {
+          let evalTimeoutMs = 20000;
+          if (params.timeoutMs !== undefined) {
+            if (typeof params.timeoutMs !== 'number' || !Number.isInteger(params.timeoutMs) || params.timeoutMs < 500 || params.timeoutMs > 120000) {
+              throw new Error(`INVALID_PARAMS: eval timeoutMs must be an integer between 500 and 120000, got ${JSON.stringify(params.timeoutMs)}.`);
+            }
+            evalTimeoutMs = params.timeoutMs;
+          }
+          timeoutMs = Math.min(evalTimeoutMs + 5000, 125_000);
+          forwardParams = { ...params, timeoutMs: evalTimeoutMs };
+        }
 
         let activeBatchId = '';
         let activeBatchFrameId = null;
@@ -505,6 +578,14 @@ export function createBridgeHub(options = {}) {
           if (params.allFrames !== undefined && typeof params.allFrames !== 'boolean') {
             throw new Error(`INVALID_PARAMS: allFrames must be a boolean, got ${JSON.stringify(params.allFrames)}.`);
           }
+          let allFramesTimeoutMs;
+          if (params.allFramesTimeoutMs !== undefined) {
+            if (typeof params.allFramesTimeoutMs !== 'number' || !Number.isInteger(params.allFramesTimeoutMs)
+                || params.allFramesTimeoutMs < 500 || params.allFramesTimeoutMs > 30000) {
+              throw new Error(`INVALID_PARAMS: allFramesTimeoutMs must be an integer between 500 and 30000, got ${JSON.stringify(params.allFramesTimeoutMs)}.`);
+            }
+            allFramesTimeoutMs = params.allFramesTimeoutMs;
+          }
           const explicitFrameId = parseOptionalFrameId(params.frameId);
           if (params.allFrames === true && explicitFrameId !== null) {
             throw new Error('INVALID_PARAMS: allFrames:true and frameId are mutually exclusive.');
@@ -519,13 +600,30 @@ export function createBridgeHub(options = {}) {
             includeText: snapshotScope.includeText,
             maxChars: snapshotScope.maxChars,
             allFrames: snapshotScope.allFrames,
+            ...(allFramesTimeoutMs !== undefined ? { allFramesTimeoutMs } : {}),
             ...(explicitFrameId !== null ? { frameId: explicitFrameId } : {}),
             snapshotSeq: snapSeq,
             hubSessionId,
+            hubSessionEpoch,
           };
+          if (Number.isFinite(rpcDeadlineEpochMs)) {
+            const rem = rpcDeadlineEpochMs - Date.now();
+            if (rem < 500) {
+              throw new Error(`SNAPSHOT_BUDGET_EXHAUSTED: remaining RPC budget (${Math.max(0, rem)}ms) is insufficient for snapshot.`);
+            }
+            timeoutMs = Math.min(timeoutMs, rem);
+          }
         } else if (method === 'interact') {
           const interactAction = String(params.action || '');
           if (interactAction === 'ocr_click') {
+            const ocrStartMs = Date.now();
+            const rawOcrBudget = Number(params.timeoutMs);
+            const ocrTotalBudgetMs = Number.isFinite(rawOcrBudget) && rawOcrBudget >= 2000
+              ? Math.min(Math.round(rawOcrBudget), 48000)
+              : 45000;
+            const ocrDeadlineEpochMs = Number.isFinite(rpcDeadlineEpochMs)
+              ? Math.min(rpcDeadlineEpochMs, ocrStartMs + ocrTotalBudgetMs)
+              : (ocrStartMs + ocrTotalBudgetMs);
             const query = typeof params.query === 'string' ? params.query.trim() : '';
             if (!query) {
               throw new Error('INVALID_PARAMS: ocr_click requires a non-empty string query.');
@@ -550,14 +648,27 @@ export function createBridgeHub(options = {}) {
               }
               if (meta.documentId) ocrRefDocId = meta.documentId;
             }
+            if (rpcSignal?.aborted) {
+              throw new Error('CANCELLED: ocr_click aborted before capture (zero clicks sent).');
+            }
+            const captureBudgetMs = Math.min(18000, Math.max(1000, ocrDeadlineEpochMs - Date.now()));
+            const capT0 = Date.now();
             const cap = await callExtension(entry, 'ocr_capture', {
               tabId: targetTabId,
               ...(params.ref ? { ref: params.ref } : {}),
               ...(params.selector ? { selector: params.selector } : {}),
               ...(ocrRefDocId ? { documentId: ocrRefDocId } : {}),
-            }, 25000);
+            }, captureBudgetMs, { signal: rpcSignal });
+            const captureMs = Date.now() - capT0;
             if (!cap || typeof cap.dataBase64 !== 'string' || !cap.dataBase64) {
               throw new Error('OCR_CAPTURE_FAILED: extension did not return image data for ocr_click.');
+            }
+            if (rpcSignal?.aborted) {
+              throw new Error('CANCELLED: ocr_click aborted after capture (zero clicks sent).');
+            }
+            const remainBeforeOcr = ocrDeadlineEpochMs - Date.now();
+            if (remainBeforeOcr < 2500) {
+              throw new Error(`OCR_DEADLINE_EXCEEDED: insufficient budget (${Math.max(0, remainBeforeOcr)}ms) remaining after capture (stage="ocr", zero clicks sent).`);
             }
             const pngBuf = Buffer.from(cap.dataBase64, 'base64');
             const ocrRes = await ocrClient.runOcrOnBuffer(pngBuf, {
@@ -567,6 +678,8 @@ export function createBridgeHub(options = {}) {
               level: params.level === 'fast' ? 'fast' : 'accurate',
               languages: Array.isArray(params.languages) ? params.languages : null,
               maxDimension: cap.cropped ? 1400 : 1600,
+              signal: rpcSignal,
+              deadlineEpochMs: ocrDeadlineEpochMs - 1500,
             });
             const hits = (ocrRes.items || []).filter((it) => Number(it.confidence ?? 0) >= minConfidence);
             if (hits.length <= occurrence) {
@@ -574,23 +687,48 @@ export function createBridgeHub(options = {}) {
                 `OCR_TEXT_NOT_FOUND: no OCR match for "${query}" at occurrence=${occurrence} (minConfidence=${minConfidence}, matched=${hits.length}).`
               );
             }
+            if (rpcSignal?.aborted) {
+              throw new Error('CANCELLED: ocr_click aborted after OCR completed (zero clicks sent).');
+            }
+            const clickRemainMs = ocrDeadlineEpochMs - Date.now();
+            if (clickRemainMs < 800) {
+              throw new Error(
+                `OCR_CLICK_DEADLINE_EXCEEDED: unified ocr_click budget exhausted before click dispatch (${Math.max(0, clickRemainMs)}ms left, stage="pre_click", zero clicks sent).`
+              );
+            }
             const hit = hits[occurrence];
             const originX = Number(cap.clipOriginCss?.x || 0);
             const originY = Number(cap.clipOriginCss?.y || 0);
             const cssX = Math.round((originX + Number(hit.centerX)) * 10) / 10;
             const cssY = Math.round((originY + Number(hit.centerY)) * 10) / 10;
-            const clickRes = await callExtension(entry, 'interact', {
-              tabId: targetTabId,
-              action: 'click_point',
-              x: cssX,
-              y: cssY,
-              coordSpace: 'css',
-              coordOrigin: 'viewport',
-              button: params.button,
-              clickCount: params.clickCount,
-              verifyVisualChange: Boolean(params.verifyVisualChange),
-              ...(typeof params.allowDomFallback === 'boolean' ? { allowDomFallback: params.allowDomFallback } : {}),
-            }, 25000);
+            const expectedState = cap.captureState && typeof cap.captureState === 'object'
+              ? { ...cap.captureState, deadlineEpochMs: ocrDeadlineEpochMs }
+              : { deadlineEpochMs: ocrDeadlineEpochMs };
+            const clickT0 = Date.now();
+            let clickRes;
+            try {
+              clickRes = await callExtension(entry, 'interact', {
+                tabId: targetTabId,
+                action: 'click_point',
+                x: cssX,
+                y: cssY,
+                coordSpace: 'css',
+                coordOrigin: 'viewport',
+                button: params.button,
+                clickCount: params.clickCount,
+                verifyVisualChange: Boolean(params.verifyVisualChange),
+                expectedState,
+                ...(typeof params.allowDomFallback === 'boolean' ? { allowDomFallback: params.allowDomFallback } : {}),
+              }, Math.min(15000, clickRemainMs), { signal: rpcSignal });
+            } catch (clickErr) {
+              if (clickErr?.dispatched === true && (clickErr?.code === 'TIMEOUT' || clickErr?.code === 'ABORTED')) {
+                throw new Error(
+                  `OCR_CLICK_OUTCOME_UNKNOWN: ${clickErr.message} (executionState="unknown", retrySafe=false; do not blindly retry mutating click).`
+                );
+              }
+              throw clickErr;
+            }
+            const clickMs = Date.now() - clickT0;
             const out = {
               browserId: entry.browserId,
               alias: getOwnProfileAlias(aliases, entry.browserId) || null,
@@ -603,6 +741,13 @@ export function createBridgeHub(options = {}) {
               ocrRevision: ocrRes.revision,
               ocrCropped: Boolean(cap.cropped),
               workerPid: ocrRes.workerPid,
+              workerReused: Boolean(ocrRes.workerReused),
+              timingMs: {
+                capture: captureMs,
+                ocr: ocrRes.ocrMs,
+                click: clickMs,
+                total: Date.now() - ocrStartMs,
+              },
             };
             if (params.observe) {
               await attachOptionalObservation(out, {
@@ -611,6 +756,8 @@ export function createBridgeHub(options = {}) {
                 aliases,
                 observeOpt: params.observe,
                 defaultQuietMs: 120,
+                signal: rpcSignal,
+                deadlineEpochMs: ocrDeadlineEpochMs,
               });
             }
             return out;
@@ -714,7 +861,7 @@ export function createBridgeHub(options = {}) {
         }
         let res;
         try {
-          res = await callExtension(entry, method, forwardParams, timeoutMs);
+          res = await callExtension(entry, method, forwardParams, timeoutMs, { signal: rpcSignal });
         } catch (extErr) {
           if (method === 'upload_files' && extErr instanceof Error) {
             let safeMsg = extErr.message;
@@ -770,7 +917,11 @@ export function createBridgeHub(options = {}) {
                 })
                 : outOfOrderPayload;
             } else {
-              const baselineEntry = cleanRes.error ? undefined : buildBaselineSummary(cleanRes, snapshotScope);
+              const baselineEntry = cleanRes.error
+                ? undefined
+                : (cleanRes.partialFrames === true
+                  ? { skipReason: 'partial_frames_fallback' }
+                  : buildBaselineSummary(cleanRes, snapshotScope));
               const recInfo = snapshots.recordTabSnapshot(
                 entry.browserId,
                 targetTabId,
@@ -834,21 +985,33 @@ export function createBridgeHub(options = {}) {
               : noSnapPayload;
           }
           if (params.includeScreenshot === true) {
-            const shotMeta = await captureTabScreenshotPayload(entry, targetTabId, {
-              format: params.screenshotFormat === 'png' ? 'png' : 'jpeg',
-              grid: Boolean(params.grid),
-              gridStep: params.gridStep,
-              zoom: params.zoom,
-              zoomPadding: params.zoomPadding,
-              zoomMaxWidth: params.zoomMaxWidth,
-              includeInline: true,
-            }, aliases);
-            const { _inlineImage, ...metaOnly } = shotMeta;
-            snapOut = {
-              ...snapOut,
-              screenshot: metaOnly,
-              ...(_inlineImage ? { _inlineImage } : {}),
-            };
+            const shotRemainMs = Number.isFinite(rpcDeadlineEpochMs)
+              ? (rpcDeadlineEpochMs - Date.now())
+              : 25000;
+            if (Number.isFinite(rpcDeadlineEpochMs) && shotRemainMs < 800) {
+              snapOut = {
+                ...snapOut,
+                screenshotError: `SCREENSHOT_BUDGET_EXHAUSTED: remaining budget (${Math.max(0, shotRemainMs)}ms) was insufficient for screenshot.`,
+              };
+            } else {
+              const shotMeta = await captureTabScreenshotPayload(entry, targetTabId, {
+                format: params.screenshotFormat === 'png' ? 'png' : 'jpeg',
+                grid: Boolean(params.grid),
+                gridStep: params.gridStep,
+                zoom: params.zoom,
+                zoomPadding: params.zoomPadding,
+                zoomMaxWidth: params.zoomMaxWidth,
+                includeInline: true,
+                signal: rpcSignal,
+                timeoutMs: shotRemainMs,
+              }, aliases);
+              const { _inlineImage, ...metaOnly } = shotMeta;
+              snapOut = {
+                ...snapOut,
+                screenshot: metaOnly,
+                ...(_inlineImage ? { _inlineImage } : {}),
+              };
+            }
           }
           return snapOut;
         } else if (method === 'navigate' || method === 'close_tab') {
@@ -887,12 +1050,17 @@ export function createBridgeHub(options = {}) {
         }
         const finalRes = { browserId: entry.browserId, alias: getOwnProfileAlias(aliases, entry.browserId) || null, ...res };
         if ((method === 'interact' || method === 'batch') && params.observe) {
+          const observeDeadlineEpochMs = Number.isFinite(rpcDeadlineEpochMs)
+            ? rpcDeadlineEpochMs
+            : (rpcStartMs + (method === 'batch' ? Math.max(50000, timeoutMs + 5000) : 50000));
           await attachOptionalObservation(finalRes, {
             entry,
             targetTabId,
             aliases,
             observeOpt: params.observe,
             defaultQuietMs: 120,
+            signal: rpcSignal,
+            deadlineEpochMs: observeDeadlineEpochMs,
           });
         }
         return finalRes;
@@ -986,6 +1154,7 @@ export function createBridgeHub(options = {}) {
         const shotMeta = await captureTabScreenshotPayload(entry, Number(params.tabId), {
           ...params,
           includeInline: params.inline === true,
+          signal: rpcSignal,
         }, aliases);
         return {
           browserId: entry.browserId,

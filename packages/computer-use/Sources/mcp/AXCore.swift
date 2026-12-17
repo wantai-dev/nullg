@@ -173,6 +173,48 @@ func axNodeFullAttrs(_ elem: AXUIElement, includeChildren: Bool, maxValueLen: In
     return AXBatchedFullNode(role: role, title: title, desc: desc, value: value, subrole: subrole, frame: frame, children: children)
 }
 
+private let searchNodeAttrsWithChildren: CFArray = [
+    kAXRoleAttribute as CFString,
+    kAXTitleAttribute as CFString,
+    kAXDescriptionAttribute as CFString,
+    kAXChildrenAttribute as CFString,
+] as CFArray
+
+private let searchNodeAttrsNoChildren: CFArray = [
+    kAXRoleAttribute as CFString,
+    kAXTitleAttribute as CFString,
+    kAXDescriptionAttribute as CFString,
+] as CFArray
+
+private let safeValueLabelAXRoles: Set<String> = [
+    "AXStaticText", "AXMenuItem", "AXButton", "AXLink", "AXTab", "AXRadioButton", "AXCheckBox",
+]
+
+func axSearchAttrs(_ elem: AXUIElement, includeChildren: Bool) -> (role: String, title: String, desc: String, children: [AXUIElement]?) {
+    let attrs = includeChildren ? searchNodeAttrsWithChildren : searchNodeAttrsNoChildren
+    let expectCount = includeChildren ? 4 : 3
+    var valuesRef: CFArray?
+    if AXUIElementCopyMultipleAttributeValues(elem, attrs, [], &valuesRef) == .success,
+       let arr = valuesRef as? [Any], arr.count == expectCount {
+        let role = (arr[0] as? String) ?? ""
+        let title = (arr[1] as? String) ?? ""
+        var desc = (arr[2] as? String) ?? ""
+        if title.isEmpty && desc.isEmpty && safeValueLabelAXRoles.contains(role) {
+            desc = readAXValueString(elem, maxLen: 160)
+        }
+        let children: [AXUIElement]? = includeChildren ? (arr[3] as? [AXUIElement]) : nil
+        return (role, title, desc, children)
+    }
+    let role: String = axAttr(elem, kAXRoleAttribute as String) ?? ""
+    let title: String = axAttr(elem, kAXTitleAttribute as String) ?? ""
+    var desc: String = axAttr(elem, kAXDescriptionAttribute as String) ?? ""
+    if title.isEmpty && desc.isEmpty && safeValueLabelAXRoles.contains(role) {
+        desc = readAXValueString(elem, maxLen: 160)
+    }
+    let children: [AXUIElement]? = includeChildren ? axAttr(elem, kAXChildrenAttribute as String) : nil
+    return (role, title, desc, children)
+}
+
 func axFingerprintAttrs(_ elem: AXUIElement) -> (role: String, title: String, desc: String) {
     var valuesRef: CFArray?
     if AXUIElementCopyMultipleAttributeValues(elem, fingerprintAttrs, [], &valuesRef) == .success,
@@ -207,18 +249,180 @@ func axFrame(_ elem: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
+// Verified Apple first-party system app cross-locale aliases (English/Chinese -> canonical bundleId).
+// Third-party apps (e.g. WeChat/Lark variants) are intentionally excluded to avoid edition ambiguity.
+private let systemAppBundleAliases: [String: String] = [
+    "system settings": "com.apple.systempreferences",
+    "system preferences": "com.apple.systempreferences",
+    "系统设置": "com.apple.systempreferences",
+    "系统偏好设置": "com.apple.systempreferences",
+    "finder": "com.apple.finder",
+    "访达": "com.apple.finder",
+    "calculator": "com.apple.calculator",
+    "计算器": "com.apple.calculator",
+    "notes": "com.apple.Notes",
+    "备忘录": "com.apple.Notes",
+    "mail": "com.apple.mail",
+    "邮件": "com.apple.mail",
+    "calendar": "com.apple.iCal",
+    "日历": "com.apple.iCal",
+    "messages": "com.apple.MobileSMS",
+    "信息": "com.apple.MobileSMS",
+    "iphone mirroring": "com.apple.ScreenContinuity",
+    "iphone镜像": "com.apple.ScreenContinuity",
+    "iphone 镜像": "com.apple.ScreenContinuity",
+    "activity monitor": "com.apple.ActivityMonitor",
+    "活动监视器": "com.apple.ActivityMonitor",
+    "preview": "com.apple.Preview",
+    "预览": "com.apple.Preview",
+    "terminal": "com.apple.Terminal",
+    "终端": "com.apple.Terminal",
+    "safari": "com.apple.Safari",
+]
+
+func resolveRunningAppByNameStrict(_ rawName: String) throws -> NSRunningApplication? {
+    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: 'app' must be a non-empty string."
+        ])
+    }
+    let lower = trimmed.lowercased()
+    let liveApps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+
+    // 1. Exact bundleIdentifier match (throws AMBIGUOUS_APP when >1 process shares the bundleId).
+    if let exactBidApp = try resolveRunningAppExactBundleId(trimmed) {
+        return exactBidApp
+    }
+
+    // 2. Registered system app alias -> canonical bundleId (strict: never fall through to fuzzy contains).
+    if let aliasBid = systemAppBundleAliases[lower] {
+        return try resolveRunningAppExactBundleId(aliasBid)
+    }
+
+    // 3. Exact localizedName match (require unique match).
+    let exactNameHits = liveApps.filter { ($0.localizedName ?? "").lowercased() == lower }
+    if exactNameHits.count == 1 { return exactNameHits[0] }
+    if exactNameHits.count > 1 {
+        let pids = exactNameHits.map { $0.processIdentifier }
+        throw NSError(domain: "agy.computer-use", code: 55, userInfo: [
+            NSLocalizedDescriptionKey: "AMBIGUOUS_APP: \(exactNameHits.count) running processes matched app name '\(trimmed)' (pids: \(pids)). Pass explicit 'pid' or 'windowId'."
+        ])
+    }
+
+    // 4. Compatibility substring contains match (require unique match; reject ambiguity).
+    let fuzzyHits = liveApps.filter {
+        ($0.localizedName ?? "").lowercased().contains(lower)
+            || ($0.bundleIdentifier ?? "").lowercased().contains(lower)
+    }
+    if fuzzyHits.count == 1 { return fuzzyHits[0] }
+    if fuzzyHits.count > 1 {
+        let desc = fuzzyHits.prefix(6).map { "\($0.localizedName ?? "?")(pid=\($0.processIdentifier))" }.joined(separator: ", ")
+        throw NSError(domain: "agy.computer-use", code: 55, userInfo: [
+            NSLocalizedDescriptionKey: "AMBIGUOUS_APP: \(fuzzyHits.count) running processes matched '\(trimmed)' (\(desc)). Pass explicit 'pid' or exact bundleId."
+        ])
+    }
+    return nil
+}
+
+func resolveRunningAppStrict(
+    appName: String?,
+    pid: Int32?,
+    windowId: UInt32?,
+    allowFrontmostFallback: Bool = true,
+    requireKnownBundleIdForWindow: Bool = false
+) throws -> NSRunningApplication {
+    var winOwnerPid: Int32? = nil
+    if let wid = windowId {
+        guard let info = findWindowBoundsAndPid(windowId: wid), info.pid > 0 else {
+            throw NSError(domain: "agy.computer-use", code: 50, userInfo: [
+                NSLocalizedDescriptionKey: "WINDOW_NOT_FOUND: windowId=\(wid) not found on screen. Call desktop_list_windows first."
+            ])
+        }
+        winOwnerPid = info.pid
+    }
+
+    var pidApp: NSRunningApplication? = nil
+    if let p = pid {
+        guard p > 0, let running = NSRunningApplication(processIdentifier: p), !running.isTerminated else {
+            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
+                NSLocalizedDescriptionKey: "Target application not found for pid=\(p)."
+            ])
+        }
+        pidApp = running
+    }
+
+    var namedApp: NSRunningApplication? = nil
+    if let name = appName {
+        guard let resolved = try resolveRunningAppByNameStrict(name) else {
+            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
+                NSLocalizedDescriptionKey: "Target application not found for '\(name)'."
+            ])
+        }
+        namedApp = resolved
+    }
+
+    // Cross-validate every explicitly provided identity dimension (fail-closed on any mismatch).
+    if let wp = winOwnerPid, let pa = pidApp, pa.processIdentifier != wp {
+        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+            NSLocalizedDescriptionKey: "TARGET_MISMATCH: windowId=\(windowId!) belongs to pid=\(wp), not requested pid=\(pa.processIdentifier)."
+        ])
+    }
+    if let wp = winOwnerPid, let na = namedApp, na.processIdentifier != wp {
+        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+            NSLocalizedDescriptionKey: "TARGET_MISMATCH: windowId=\(windowId!) belongs to pid=\(wp), not requested app '\(appName!)' (pid=\(na.processIdentifier))."
+        ])
+    }
+    if let pa = pidApp, let na = namedApp, pa.processIdentifier != na.processIdentifier {
+        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+            NSLocalizedDescriptionKey: "TARGET_MISMATCH: requested pid=\(pa.processIdentifier) does not match app '\(appName!)' (pid=\(na.processIdentifier))."
+        ])
+    }
+
+    let resolved: NSRunningApplication
+    if let pa = pidApp {
+        resolved = pa
+    } else if let na = namedApp {
+        resolved = na
+    } else if let wp = winOwnerPid {
+        guard let ownerApp = NSRunningApplication(processIdentifier: wp), !ownerApp.isTerminated else {
+            throw NSError(domain: "agy.computer-use", code: 50, userInfo: [
+                NSLocalizedDescriptionKey: "WINDOW_NOT_FOUND: owning process pid=\(wp) for windowId=\(windowId!) is no longer running."
+            ])
+        }
+        resolved = ownerApp
+    } else if allowFrontmostFallback {
+        guard let front = NSWorkspace.shared.frontmostApplication, !front.isTerminated else {
+            throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
+                NSLocalizedDescriptionKey: "Target application not found."
+            ])
+        }
+        resolved = front
+    } else {
+        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+            NSLocalizedDescriptionKey: "INVALID_PARAM: explicit 'windowId', 'pid', or 'app' is required."
+        ])
+    }
+
+    if windowId != nil && requireKnownBundleIdForWindow {
+        let bid = (resolved.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if bid.isEmpty {
+            throw NSError(domain: "agy.computer-use", code: 54, userInfo: [
+                NSLocalizedDescriptionKey: "TARGET_IDENTITY_UNKNOWN: cannot verify bundleIdentifier for windowId=\(windowId!) (pid=\(resolved.processIdentifier)); refusing unprotected window access."
+            ])
+        }
+    }
+    return resolved
+}
+
 func resolveRunningApp(appName: String?, pid: Int32?) -> NSRunningApplication? {
     if let p = pid {
         guard p > 0 else { return nil }
-        return NSRunningApplication(processIdentifier: p)
+        let app = NSRunningApplication(processIdentifier: p)
+        return (app?.isTerminated == true) ? nil : app
     }
     if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-        let lower = name.lowercased()
-        let apps = NSWorkspace.shared.runningApplications
-        if let exact = apps.first(where: { ($0.localizedName ?? "").lowercased() == lower || ($0.bundleIdentifier ?? "").lowercased() == lower }) {
-            return exact
-        }
-        return apps.first(where: { ($0.localizedName ?? "").lowercased().contains(lower) || ($0.bundleIdentifier ?? "").lowercased().contains(lower) })
+        return try? resolveRunningAppByNameStrict(name)
     }
     return NSWorkspace.shared.frontmostApplication
 }
@@ -379,9 +583,29 @@ func inspectFocusedKeyboardLabel(app: NSRunningApplication?) -> String? {
     return parts.isEmpty ? nil : parts.joined(separator: " | ")
 }
 
+private let electronAXLock = NSLock()
+private var electronAXAttemptedPids = Set<Int32>()
+
+func ensureElectronAccessibilityEnabled(_ appElem: AXUIElement, pid: Int32) {
+    guard pid > 0 else { return }
+    electronAXLock.lock()
+    if electronAXAttemptedPids.contains(pid) {
+        electronAXLock.unlock()
+        return
+    }
+    if electronAXAttemptedPids.count > 256 {
+        electronAXAttemptedPids.removeAll(keepingCapacity: true)
+    }
+    electronAXAttemptedPids.insert(pid)
+    electronAXLock.unlock()
+    // Official Electron/Chromium opt-in to build AXWebArea without triggering VoiceOver/AXEnhancedUserInterface side effects on native apps.
+    _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
 func makeTimedAppElement(pid: Int32) -> AXUIElement {
     let elem = AXUIElementCreateApplication(pid)
     applyAXMessagingTimeout(elem)
+    ensureElectronAccessibilityEnabled(elem, pid: pid)
     return elem
 }
 

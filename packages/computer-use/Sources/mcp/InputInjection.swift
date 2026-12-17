@@ -54,30 +54,43 @@ func validateDeliveryTarget(deliveryMode rawMode: String?, pid: Int32?, windowId
         ])
     }
     if mode == "hid" {
+        if pid != nil || appName != nil {
+            let resolved = try resolveRunningAppStrict(
+                appName: appName,
+                pid: pid,
+                windowId: windowId,
+                allowFrontmostFallback: false,
+                requireKnownBundleIdForWindow: false
+            )
+            return ("hid", resolved.processIdentifier, resolved)
+        }
         return ("hid", nil, nil)
     }
-    var resolvedPid = pid
-    let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if resolvedPid == nil && windowId == nil && trimmedApp.isEmpty {
-        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
-            NSLocalizedDescriptionKey: "INVALID_PARAM: deliveryMode='background' requires an explicit target via 'pid', 'windowId', or 'app'."
-        ])
+    let resolved = try resolveRunningAppStrict(
+        appName: appName,
+        pid: pid,
+        windowId: windowId,
+        allowFrontmostFallback: false,
+        requireKnownBundleIdForWindow: windowId != nil
+    )
+    return ("background", resolved.processIdentifier, resolved)
+}
+
+private func makeIsolatedEventSource() -> CGEventSource? {
+    // Isolate injected CGEvents from live physical HID modifier state so lingering Cmd/Shift/Alt/Ctrl never leaks into typed text or clicks.
+    return CGEventSource(stateID: .privateState)
+}
+
+private func cancellableSleepMs(_ totalMs: Int, reqKey: String?) throws {
+    guard totalMs > 0 else { return }
+    var remaining = totalMs
+    while remaining > 0 {
+        try throwIfCancelled(reqKey)
+        let slice = min(remaining, 25)
+        usleep(useconds_t(slice * 1000))
+        remaining -= slice
     }
-    if resolvedPid == nil, let wid = windowId {
-        guard let info = findWindowBoundsAndPid(windowId: wid), info.pid > 0 else {
-            throw NSError(domain: "agy.computer-use", code: 50, userInfo: [
-                NSLocalizedDescriptionKey: "WINDOW_NOT_FOUND: cannot resolve owning pid for windowId=\(wid)."
-            ])
-        }
-        resolvedPid = info.pid
-    }
-    let resolvedApp = resolveRunningApp(appName: trimmedApp.isEmpty ? nil : trimmedApp, pid: resolvedPid)
-    guard let app = resolvedApp, app.processIdentifier > 0 else {
-        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
-            NSLocalizedDescriptionKey: "INVALID_PARAM: deliveryMode='background' requires a running target via 'pid', 'windowId', or 'app'."
-        ])
-    }
-    return ("background", app.processIdentifier, app)
+    try throwIfCancelled(reqKey)
 }
 
 func performMouseAction(
@@ -90,71 +103,190 @@ func performMouseAction(
     deltaY: Int32,
     modifiers: [String]?,
     deliveryMode: String = "hid",
-    targetPid: Int32? = nil
+    targetPid: Int32? = nil,
+    repeatCount: Int = 1,
+    intervalMs: Int = 25,
+    steps: Int = 12,
+    stepDelayMs: Int = 12,
+    holdStartMs: Int = 0,
+    holdEndMs: Int = 0,
+    reqKey: String? = nil
 ) throws -> [String: Any] {
+    try throwIfCancelled(reqKey)
     try requireAccessibilityForInput()
+
+    // Upfront gesture duration budget validation (fail-closed before posting any event).
+    let maxGestureBudgetMs = 5000
+    if action == "scroll" {
+        guard repeatCount >= 1 && repeatCount <= 30 && intervalMs >= 10 && intervalMs <= 200 else {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: scroll repeatCount must be 1..30 and intervalMs must be 10..200."
+            ])
+        }
+        let scrollDurationMs = (repeatCount - 1) * intervalMs
+        if scrollDurationMs > maxGestureBudgetMs {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: scroll gesture duration \(scrollDurationMs)ms exceeds \(maxGestureBudgetMs)ms cap (repeatCount=\(repeatCount), intervalMs=\(intervalMs))."
+            ])
+        }
+    } else if action == "drag" {
+        guard steps >= 1 && steps <= 60 && stepDelayMs >= 5 && stepDelayMs <= 100 && holdStartMs >= 0 && holdStartMs <= 500 && holdEndMs >= 0 && holdEndMs <= 500 else {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: drag steps must be 1..60, stepDelayMs 5..100, holdStartMs/holdEndMs 0..500."
+            ])
+        }
+        let dragDurationMs = holdStartMs + steps * stepDelayMs + holdEndMs
+        if dragDurationMs > maxGestureBudgetMs {
+            throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "INVALID_PARAM: drag gesture duration \(dragDurationMs)ms exceeds \(maxGestureBudgetMs)ms cap (holdStartMs=\(holdStartMs), steps=\(steps), stepDelayMs=\(stepDelayMs), holdEndMs=\(holdEndMs))."
+            ])
+        }
+    }
+
     let pt = CGPoint(x: x, y: y)
     let flags = parseModifierFlags(modifiers)
+    let evSource = makeIsolatedEventSource()
 
-    func postMouse(_ type: CGEventType, button: CGMouseButton, at point: CGPoint, clickState: Int64 = 1) {
-        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else { return }
-        if !flags.isEmpty { ev.flags = flags }
+    func ensureTargetAliveIfBound() throws {
+        if let pid = targetPid, pid > 0 {
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+                throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
+                    NSLocalizedDescriptionKey: "TARGET_APP_TERMINATED: target pid=\(pid) exited during mouse gesture."
+                ])
+            }
+            if deliveryMode == "hid" {
+                let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                if frontPid != pid {
+                    throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                        NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: frontmost pid changed to \(frontPid) (expected \(pid)) during hid gesture."
+                    ])
+                }
+            }
+        }
+    }
+
+    func postMouse(_ type: CGEventType, button: CGMouseButton, at point: CGPoint, clickState: Int64 = 1) throws {
+        guard let ev = CGEvent(mouseEventSource: evSource, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
+            throw NSError(domain: "agy.computer-use", code: 34, userInfo: [
+                NSLocalizedDescriptionKey: "CGEVENT_CREATE_FAILED: failed to construct mouse CGEvent (type=\(type.rawValue))."
+            ])
+        }
+        ev.flags = flags
         ev.setIntegerValueField(.mouseEventClickState, value: clickState)
         dispatchCGEvent(ev, deliveryMode: deliveryMode, targetPid: targetPid)
     }
 
+    try ensureTargetAliveIfBound()
+
     switch action {
     case "move":
-        postMouse(.mouseMoved, button: .left, at: pt)
+        try postMouse(.mouseMoved, button: .left, at: pt)
 
     case "left_click":
-        postMouse(.mouseMoved, button: .left, at: pt)
+        try postMouse(.mouseMoved, button: .left, at: pt)
         usleep(15_000)
-        postMouse(.leftMouseDown, button: .left, at: pt, clickState: 1)
+        var downPosted = false
+        defer { if downPosted { _ = try? postMouse(.leftMouseUp, button: .left, at: pt, clickState: 1) } }
+        try postMouse(.leftMouseDown, button: .left, at: pt, clickState: 1)
+        downPosted = true
         usleep(25_000)
-        postMouse(.leftMouseUp, button: .left, at: pt, clickState: 1)
+        try postMouse(.leftMouseUp, button: .left, at: pt, clickState: 1)
+        downPosted = false
 
     case "double_click":
-        postMouse(.mouseMoved, button: .left, at: pt)
+        try postMouse(.mouseMoved, button: .left, at: pt)
         usleep(15_000)
-        postMouse(.leftMouseDown, button: .left, at: pt, clickState: 1)
-        postMouse(.leftMouseUp, button: .left, at: pt, clickState: 1)
+        var downPosted = false
+        var activeClickState: Int64 = 1
+        defer { if downPosted { _ = try? postMouse(.leftMouseUp, button: .left, at: pt, clickState: activeClickState) } }
+        try postMouse(.leftMouseDown, button: .left, at: pt, clickState: 1)
+        downPosted = true
+        try postMouse(.leftMouseUp, button: .left, at: pt, clickState: 1)
+        downPosted = false
         usleep(40_000)
-        postMouse(.leftMouseDown, button: .left, at: pt, clickState: 2)
-        postMouse(.leftMouseUp, button: .left, at: pt, clickState: 2)
+        activeClickState = 2
+        try postMouse(.leftMouseDown, button: .left, at: pt, clickState: 2)
+        downPosted = true
+        try postMouse(.leftMouseUp, button: .left, at: pt, clickState: 2)
+        downPosted = false
 
     case "right_click":
-        postMouse(.mouseMoved, button: .right, at: pt)
+        try postMouse(.mouseMoved, button: .right, at: pt)
         usleep(15_000)
-        postMouse(.rightMouseDown, button: .right, at: pt, clickState: 1)
+        var downPosted = false
+        defer { if downPosted { _ = try? postMouse(.rightMouseUp, button: .right, at: pt, clickState: 1) } }
+        try postMouse(.rightMouseDown, button: .right, at: pt, clickState: 1)
+        downPosted = true
         usleep(25_000)
-        postMouse(.rightMouseUp, button: .right, at: pt, clickState: 1)
+        try postMouse(.rightMouseUp, button: .right, at: pt, clickState: 1)
+        downPosted = false
 
     case "drag":
         guard let tx = toX, let ty = toY else {
             throw NSError(domain: "agy.computer-use", code: 32, userInfo: [NSLocalizedDescriptionKey: "toX and toY are required for drag action."])
         }
         let endPt = CGPoint(x: tx, y: ty)
-        postMouse(.mouseMoved, button: .left, at: pt)
-        usleep(20_000)
-        postMouse(.leftMouseDown, button: .left, at: pt)
-        let steps = 12
-        for i in 1...steps {
-            let ratio = Double(i) / Double(steps)
-            let cur = CGPoint(x: x + (tx - x) * ratio, y: y + (ty - y) * ratio)
-            postMouse(.leftMouseDragged, button: .left, at: cur)
-            usleep(12_000)
+        try postMouse(.mouseMoved, button: .left, at: pt)
+        try cancellableSleepMs(20, reqKey: reqKey)
+        try ensureTargetAliveIfBound()
+
+        var mouseDownPosted = false
+        var lastPoint = pt
+        // Guarantee matching leftMouseUp on normal completion, cancellation, or error (never leave button stuck down).
+        defer {
+            if mouseDownPosted {
+                _ = try? postMouse(.leftMouseUp, button: .left, at: lastPoint)
+                mouseDownPosted = false
+            }
         }
-        postMouse(.leftMouseUp, button: .left, at: endPt)
+        try postMouse(.leftMouseDown, button: .left, at: pt)
+        mouseDownPosted = true
+        do {
+            if holdStartMs > 0 {
+                try cancellableSleepMs(holdStartMs, reqKey: reqKey)
+            }
+            for i in 1...steps {
+                try throwIfCancelled(reqKey)
+                try ensureTargetAliveIfBound()
+                let ratio = Double(i) / Double(steps)
+                let cur = CGPoint(x: x + (tx - x) * ratio, y: y + (ty - y) * ratio)
+                try postMouse(.leftMouseDragged, button: .left, at: cur)
+                lastPoint = cur
+                try cancellableSleepMs(stepDelayMs, reqKey: reqKey)
+            }
+            if holdEndMs > 0 {
+                try cancellableSleepMs(holdEndMs, reqKey: reqKey)
+            }
+            try postMouse(.leftMouseUp, button: .left, at: endPt)
+            mouseDownPosted = false
+        } catch let err as NSError {
+            if err.code == 60 {
+                throw NSError(domain: "agy.computer-use", code: 60, userInfo: [
+                    NSLocalizedDescriptionKey: "CANCELLED: drag cancelled mid-gesture (mouseReleased=true, partialSideEffect=true at \(safeRoundedInt(lastPoint.x)),\(safeRoundedInt(lastPoint.y)))."
+                ])
+            }
+            throw err
+        }
 
     case "scroll":
         if deliveryMode != "background" {
-            postMouse(.mouseMoved, button: .left, at: pt)
+            try postMouse(.mouseMoved, button: .left, at: pt)
             usleep(10_000)
         }
-        if let scrollEv = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
+        for i in 0..<repeatCount {
+            if i > 0 {
+                try cancellableSleepMs(intervalMs, reqKey: reqKey)
+                try ensureTargetAliveIfBound()
+            } else {
+                try throwIfCancelled(reqKey)
+            }
+            guard let scrollEv = CGEvent(scrollWheelEvent2Source: evSource, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else {
+                throw NSError(domain: "agy.computer-use", code: 34, userInfo: [
+                    NSLocalizedDescriptionKey: "CGEVENT_CREATE_FAILED: failed to construct scroll CGEvent."
+                ])
+            }
             scrollEv.location = pt
-            if !flags.isEmpty { scrollEv.flags = flags }
+            scrollEv.flags = flags
             dispatchCGEvent(scrollEv, deliveryMode: deliveryMode, targetPid: targetPid)
         }
 
@@ -169,6 +301,16 @@ func performMouseAction(
         "x": safeRoundedInt(x),
         "y": safeRoundedInt(y),
     ]
+    if action == "scroll" && repeatCount > 1 {
+        res["repeatCount"] = repeatCount
+        res["intervalMs"] = intervalMs
+    }
+    if action == "drag" {
+        res["steps"] = steps
+        res["stepDelayMs"] = stepDelayMs
+        if holdStartMs > 0 { res["holdStartMs"] = holdStartMs }
+        if holdEndMs > 0 { res["holdEndMs"] = holdEndMs }
+    }
     if deliveryMode == "background", let pid = targetPid {
         res["pid"] = pid
         res["note"] = "Posted via CGEventPostToPid without moving the physical cursor or activating the window. Some Electron/sandboxed apps may ignore background CGEvents; verify via desktop_ax_tree or desktop_screenshot."
@@ -195,14 +337,17 @@ let macKeyCodeMap: [String: CGKeyCode] = [
 
 func typeUnicodeText(_ text: String, deliveryMode: String = "hid", targetPid: Int32? = nil) throws {
     try requireAccessibilityForInput()
+    let evSource = makeIsolatedEventSource()
     let utf16 = Array(text.utf16)
     let chunkSize = 16
     var idx = 0
     while idx < utf16.count {
         let end = min(idx + chunkSize, utf16.count)
         var slice = Array(utf16[idx..<end])
-        if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-           let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+        if let down = CGEvent(keyboardEventSource: evSource, virtualKey: 0, keyDown: true),
+           let up = CGEvent(keyboardEventSource: evSource, virtualKey: 0, keyDown: false) {
+            down.flags = []
+            up.flags = []
             down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
             up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
             dispatchCGEvent(down, deliveryMode: deliveryMode, targetPid: targetPid)
@@ -211,6 +356,14 @@ func typeUnicodeText(_ text: String, deliveryMode: String = "hid", targetPid: In
         usleep(8_000)
         idx = end
     }
+}
+
+private func modifierKeyCode(for flag: CGEventFlags) -> CGKeyCode? {
+    if flag == .maskCommand { return 55 }
+    if flag == .maskShift { return 56 }
+    if flag == .maskAlternate { return 58 }
+    if flag == .maskControl { return 59 }
+    return nil
 }
 
 func sendKeyCombo(_ combo: String, deliveryMode: String = "hid", targetPid: Int32? = nil) throws {
@@ -224,16 +377,29 @@ func sendKeyCombo(_ combo: String, deliveryMode: String = "hid", targetPid: Int3
     }
     let modList = Array(parts.dropLast())
     let flags = parseModifierFlags(modList)
+    let evSource = makeIsolatedEventSource()
 
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+    guard let down = CGEvent(keyboardEventSource: evSource, virtualKey: keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: evSource, virtualKey: keyCode, keyDown: false) else {
         throw NSError(domain: "agy.computer-use", code: 36, userInfo: [NSLocalizedDescriptionKey: "Failed to construct CGEvent for key combo."])
     }
-    if !flags.isEmpty {
-        down.flags = flags
-        up.flags = flags
-    }
+    down.flags = flags
+    up.flags = flags
     dispatchCGEvent(down, deliveryMode: deliveryMode, targetPid: targetPid)
     usleep(20_000)
     dispatchCGEvent(up, deliveryMode: deliveryMode, targetPid: targetPid)
+
+    // Explicitly flush modifier release state so subsequent text input never inherits a stuck Cmd/Shift/Alt/Ctrl flag (e.g., Cmd+A followed by 'h' triggering Cmd+H).
+    if !flags.isEmpty {
+        usleep(8_000)
+        let orderedMods: [CGEventFlags] = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+        for modFlag in orderedMods where flags.contains(modFlag) {
+            if let modCode = modifierKeyCode(for: modFlag),
+               let resetEv = CGEvent(keyboardEventSource: evSource, virtualKey: modCode, keyDown: false) {
+                resetEv.type = .flagsChanged
+                resetEv.flags = []
+                dispatchCGEvent(resetEv, deliveryMode: deliveryMode, targetPid: targetPid)
+            }
+        }
+    }
 }

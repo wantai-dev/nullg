@@ -320,6 +320,9 @@ export function applySnapshotDiff({
   if (fullPayload.staleOutOfOrder) {
     return makeFullFallback(fullPayload, requestedSince, 'stale_out_of_order');
   }
+  if (fullPayload.partialFrames === true || rawRes.partialFrames === true) {
+    return makeFullFallback(fullPayload, requestedSince, 'partial_frames_fallback');
+  }
 
   const targetBaseId = requestedSince === 'latest' ? previousSnapshotId : requestedSince;
   if (!targetBaseId) {

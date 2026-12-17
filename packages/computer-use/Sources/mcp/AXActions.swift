@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 
 func matchRank(title: String, desc: String, qRaw: String, qLower: String, exactOnly: Bool) -> (rank: Int, label: String)? {
     let tTrim = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -59,10 +60,31 @@ func pressAXRef(
     let labelForPolicy = [resolved.entry.title, resolved.entry.description, fp.title, fp.desc, liveFpVal]
         .filter { !$0.isEmpty }
         .joined(separator: " ")
-    let liveBid = resolved.snapshot.bundleId.isEmpty
-        ? NSRunningApplication(processIdentifier: resolved.snapshot.pid)?.bundleIdentifier
-        : resolved.snapshot.bundleId
-    try enforceWritePolicy(bundleId: liveBid, appName: resolved.snapshot.appName, targetLabel: labelForPolicy, confirmSensitive: confirmSensitive, kind: .click)
+    guard let liveProc = NSRunningApplication(processIdentifier: resolved.snapshot.pid), !liveProc.isTerminated else {
+        throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
+            NSLocalizedDescriptionKey: "STALE_REF: owning process pid=\(resolved.snapshot.pid) for ref '\(resolved.normalizedRef)' is no longer running."
+        ])
+    }
+    let currentProcBid = (liveProc.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !resolved.snapshot.bundleId.isEmpty && !currentProcBid.isEmpty && currentProcBid.lowercased() != resolved.snapshot.bundleId.lowercased() {
+        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+            NSLocalizedDescriptionKey: "TARGET_MISMATCH: pid=\(resolved.snapshot.pid) now belongs to '\(currentProcBid)', not snapshot bundleId '\(resolved.snapshot.bundleId)'."
+        ])
+    }
+    if let expWid = expectedWindowId {
+        guard let info = findWindowBoundsAndPid(windowId: expWid), info.pid > 0 else {
+            throw NSError(domain: "agy.computer-use", code: 50, userInfo: [
+                NSLocalizedDescriptionKey: "WINDOW_NOT_FOUND: windowId=\(expWid) not found on screen. Call desktop_list_windows first."
+            ])
+        }
+        if info.pid != resolved.snapshot.pid {
+            throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                NSLocalizedDescriptionKey: "TARGET_MISMATCH: windowId=\(expWid) belongs to pid=\(info.pid), not ref snapshot pid=\(resolved.snapshot.pid)."
+            ])
+        }
+    }
+    let liveBid = currentProcBid.isEmpty ? resolved.snapshot.bundleId : currentProcBid
+    try enforceWritePolicy(bundleId: liveBid, appName: liveProc.localizedName ?? resolved.snapshot.appName, targetLabel: labelForPolicy, confirmSensitive: confirmSensitive, kind: .click)
 
     let err = AXUIElementPerformAction(resolved.entry.element, kAXPressAction as CFString)
     guard err == .success else {
@@ -168,7 +190,9 @@ func findAXElementByTitle(
     titleRegex: NSRegularExpression? = nil,
     exactOnly: Bool,
     requirePressAction: Bool,
-    maxDepth: Int = 9,
+    maxDepth: Int = 24,
+    maxVisited: Int = 3500,
+    timeoutMs: Int = 1500,
     reqKey: String? = nil
 ) throws -> (element: AXUIElement, windowId: UInt32?, role: String, title: String, description: String, matchType: String)? {
     let appElem = makeTimedAppElement(pid: app.processIdentifier)
@@ -186,17 +210,26 @@ func findAXElementByTitle(
     var best: (element: AXUIElement, windowId: UInt32?, role: String, title: String, description: String, matchType: String)? = nil
     var bestRank = Int.max
     var visited = 0
+    let maxRawDepth = max(48, maxDepth * 2)
+    let deadline = CFAbsoluteTimeGetCurrent() + Double(max(100, timeoutMs)) / 1000.0
 
-    func search(_ elem: AXUIElement, depth: Int, ownerWid: UInt32?) throws {
-        if bestRank == 0 || depth > maxDepth { return }
+    func search(_ elem: AXUIElement, depth: Int, rawDepth: Int, inWebArea: Bool, ownerWid: UInt32?) throws {
+        if bestRank == 0 || depth > maxDepth || rawDepth > maxRawDepth || visited >= maxVisited { return }
         visited += 1
-        if (visited & 7) == 0 { try throwIfCancelled(reqKey) }
-        let role: String = axAttr(elem, kAXRoleAttribute as String) ?? ""
+        if (visited & 7) == 0 {
+            try throwIfCancelled(reqKey)
+            if CFAbsoluteTimeGetCurrent() >= deadline { return }
+        }
+        applyAXMessagingTimeout(elem)
+        let wantChildren = rawDepth < maxRawDepth
+        let info = axSearchAttrs(elem, includeChildren: wantChildren)
+        let role = info.role
+        let nowInWebArea = inWebArea || role == "AXWebArea"
         let roleOk = rLower.isEmpty || role.lowercased() == rLower
 
         if roleOk {
-            let title: String = axAttr(elem, kAXTitleAttribute as String) ?? ""
-            let desc: String = axAttr(elem, kAXDescriptionAttribute as String) ?? ""
+            let title = info.title
+            let desc = info.desc
             if let hit = matchRankMulti(title: title, desc: desc, queries: queries, regex: titleRegex, exactOnly: exactOnly),
                hit.rank < bestRank {
                 var actionOk = true
@@ -217,17 +250,22 @@ func findAXElementByTitle(
                 }
             }
         }
-        if let children: [AXUIElement] = axAttr(elem, kAXChildrenAttribute as String) {
-            for child in children {
-                try search(child, depth: depth + 1, ownerWid: ownerWid)
-                if bestRank == 0 { return }
+        if let children = info.children, !children.isEmpty, rawDepth < maxRawDepth {
+            let isWrapperRole = (role == "AXGroup" || role == "AXGenericElement")
+            let isTransparentWrapper = (depth >= 1 && isWrapperRole) && (children.count == 1 || (nowInWebArea && info.title.isEmpty && info.desc.isEmpty))
+            let nextDepth = isTransparentWrapper ? depth : (depth + 1)
+            if nextDepth <= maxDepth {
+                for child in children {
+                    try search(child, depth: nextDepth, rawDepth: rawDepth + 1, inWebArea: nowInWebArea, ownerWid: ownerWid)
+                    if bestRank == 0 || visited >= maxVisited { return }
+                }
             }
         }
     }
 
     for tw in targetWindows {
-        try search(tw.element, depth: 0, ownerWid: tw.windowId)
-        if bestRank == 0 { break }
+        try search(tw.element, depth: 0, rawDepth: 0, inWebArea: false, ownerWid: tw.windowId)
+        if bestRank == 0 || visited >= maxVisited { break }
     }
     return best
 }
@@ -241,7 +279,7 @@ func pressAXElement(
     titleRegex: NSRegularExpression? = nil,
     exactOnly: Bool = false,
     confirmSensitive: Bool = false,
-    maxDepth: Int = 9,
+    maxDepth: Int = 24,
     reqKey: String? = nil
 ) throws -> [String: Any] {
     try throwIfCancelled(reqKey)
@@ -302,7 +340,15 @@ func pressAXElement(
     return matchedInfo
 }
 
-func runAXBatch(args: [String: Any], reqKey: String?) throws -> [String: Any] {
+func runAXBatch(args: [String: Any], reqKey: String?) throws -> Any {
+    let result = try runAXBatchInternal(args: args, reqKey: reqKey)
+    if let imgData = result.imageData, let mime = result.imageMimeType {
+        return ToolCallOutput(payload: result.payload, imageData: imgData, imageMimeType: mime)
+    }
+    return result.payload
+}
+
+private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> (payload: [String: Any], imageData: Data?, imageMimeType: String?) {
     try throwIfCancelled(reqKey)
     if isScreenLocked() {
         throw NSError(domain: "agy.computer-use", code: 29, userInfo: [
@@ -321,7 +367,7 @@ func runAXBatch(args: [String: Any], reqKey: String?) throws -> [String: Any] {
         throw NSError(domain: "agy.computer-use", code: 49, userInfo: [NSLocalizedDescriptionKey: "steps exceeds hard limit of 32."])
     }
 
-    let appName = args["app"] as? String
+    let appName = try parseOptionalAppName(args)
     let pidVal = try parseOptionalPid(args)
     let windowId = try parseOptionalWindowId(args)
     let stopOnError = try parseOptionalBool(args, key: "stopOnError", defaultValue: true)
@@ -337,15 +383,22 @@ func runAXBatch(args: [String: Any], reqKey: String?) throws -> [String: Any] {
     if let obs = args["observe"] as? [String: Any] {
         _ = try parseOptionalBool(obs, key: "interactiveOnly", defaultValue: false)
         _ = try parseOptionalBool(obs, key: "skeleton", defaultValue: false)
+        _ = try parseOptionalBool(obs, key: "includeTree", defaultValue: true)
+        _ = try parseOptionalBool(obs, key: "includeScreenshot", defaultValue: false)
+        _ = try parseOptionalBool(obs, key: "grid", defaultValue: false)
     }
 
-    guard let targetApp = resolveRunningApp(appName: appName, pid: pidVal) else {
-        throw NSError(domain: "agy.computer-use", code: 42, userInfo: [NSLocalizedDescriptionKey: "Target application not found."])
-    }
+    let targetApp = try resolveRunningAppStrict(
+        appName: appName,
+        pid: pidVal,
+        windowId: windowId,
+        allowFrontmostFallback: true,
+        requireKnownBundleIdForWindow: windowId != nil
+    )
     // Check batch-level read/block/view_only/confirm policy (click_only is enforced per-step so click-only batches succeed!)
     let batchHasOnlyReads = steps.allSatisfy { s in
         let a = (s["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return a == "wait_for" || a == "verify" || a == "extract"
+        return a == "wait_for" || a == "verify" || a == "extract" || a == "sleep"
     }
     try enforceWritePolicy(
         bundleId: targetApp.bundleIdentifier,
@@ -1088,7 +1141,8 @@ func runAXBatch(args: [String: Any], reqKey: String?) throws -> [String: Any] {
                             "confirmSensitive": stepConfirm,
                         ]
                         if let ew = effectiveWid { subArgs["windowId"] = Int(ew) }
-                        let subRes = try runAXBatch(args: subArgs, reqKey: reqKey)
+                        let subOut = try runAXBatchInternal(args: subArgs, reqKey: reqKey)
+                        let subRes = subOut.payload
                         if (subRes["ok"] as? Bool) != true {
                             let errTxt = ((subRes["results"] as? [[String: Any]])?.first?["error"] as? String) ?? "loop_until body step failed"
                             throw NSError(domain: "agy.computer-use", code: 48, userInfo: [NSLocalizedDescriptionKey: errTxt])
@@ -1109,9 +1163,183 @@ func runAXBatch(args: [String: Any], reqKey: String?) throws -> [String: Any] {
                 }
                 return ["index": idx, "action": "loop_until", "ok": true, "satisfied": false, "iterations": iterations]
 
+            case "click", "scroll":
+                guard let x = jsonFiniteDouble(step["x"]),
+                      let y = jsonFiniteDouble(step["y"]),
+                      abs(x) <= 1_000_000, abs(y) <= 1_000_000 else {
+                    throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                        NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) \(action) requires finite numeric 'x' and 'y'."
+                    ])
+                }
+                guard let widForInput = effectiveWid else {
+                    throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                        NSLocalizedDescriptionKey: "WINDOW_UNKNOWN: Step \(idx) \(action) requires a resolved windowId."
+                    ])
+                }
+                let dMode = ((step["deliveryMode"] as? String) ?? "background").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard dMode == "background" || dMode == "hid" else {
+                    throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                        NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) \(action) deliveryMode must be 'background' or 'hid'."
+                    ])
+                }
+                guard let winList = CGWindowListCopyWindowInfo([.optionIncludingWindow], widForInput) as? [[String: Any]],
+                      let winInfo = winList.first,
+                      let ownerPid = (winInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      ownerPid == targetApp.processIdentifier,
+                      let bDict = winInfo[kCGWindowBounds as String] as? [String: Any],
+                      let wx = (bDict["X"] as? NSNumber)?.doubleValue,
+                      let wy = (bDict["Y"] as? NSNumber)?.doubleValue,
+                      let ww = (bDict["Width"] as? NSNumber)?.doubleValue,
+                      let wh = (bDict["Height"] as? NSNumber)?.doubleValue,
+                      wx.isFinite, wy.isFinite, ww.isFinite, wh.isFinite, ww > 0, wh > 0 else {
+                    throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                        NSLocalizedDescriptionKey: "WINDOW_MOVED_OR_CLOSED: cannot verify windowId=\(widForInput) ownership/bounds before \(action)."
+                    ])
+                }
+                let tol = 2.0
+                if x < wx - tol || y < wy - tol || x > wx + ww + tol || y > wy + wh + tol {
+                    throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                        NSLocalizedDescriptionKey: "OUT_OF_WINDOW_BOUNDS: Step \(idx) \(action) target (\(safeRoundedInt(x)),\(safeRoundedInt(y))) is outside windowId=\(widForInput) bounds (\(safeRoundedInt(wx)),\(safeRoundedInt(wy)),\(safeRoundedInt(ww))x\(safeRoundedInt(wh)))."
+                    ])
+                }
+                if dMode == "hid" {
+                    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    if frontPid != targetApp.processIdentifier {
+                        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                            NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: Step \(idx) \(action) deliveryMode='hid' requires target app (pid=\(targetApp.processIdentifier)) to be frontmost (current frontmost pid=\(frontPid)). Use deliveryMode='background' or focus the window first."
+                        ])
+                    }
+                }
+                var hitLabel: String? = nil
+                if action == "click" && AXIsProcessTrusted() {
+                    var hitEl: AXUIElement?
+                    if AXUIElementCopyElementAtPosition(appElem, Float(x), Float(y), &hitEl) == .success, let el = hitEl {
+                        let fp = axFingerprintAttrs(el)
+                        let joined = [fp.title, fp.desc].filter { !$0.isEmpty }.joined(separator: " ")
+                        if !joined.isEmpty { hitLabel = joined }
+                    }
+                }
+                try enforceWritePolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName, targetLabel: hitLabel, confirmSensitive: stepConfirm, kind: .click)
+                let verifyVisual = try parseOptionalBool(step, key: "verifyVisualChange", defaultValue: false)
+                var beforeTmp: String? = nil
+                var afterTmp: String? = nil
+                defer {
+                    if let p = beforeTmp { try? FileManager.default.removeItem(atPath: p) }
+                    if let p = afterTmp { try? FileManager.default.removeItem(atPath: p) }
+                }
+                if verifyVisual {
+                    try enforceReadPolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName)
+                    let tmpPath = NSTemporaryDirectory() + "agy-batch-vdiff-before-\(UUID().uuidString.prefix(8)).jpg"
+                    if let cap = try? captureScreenOrWindow(windowId: widForInput, region: nil, outputPath: tmpPath, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
+                        beforeTmp = cap.savedPath
+                    }
+                }
+                let mouseAct: String
+                if action == "scroll" {
+                    mouseAct = "scroll"
+                } else {
+                    let rawCa = ((step["clickAction"] as? String) ?? "left_click").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard rawCa == "left_click" || rawCa == "double_click" || rawCa == "right_click" else {
+                        throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                            NSLocalizedDescriptionKey: "INVALID_PARAM: clickAction must be 'left_click', 'double_click', or 'right_click'."
+                        ])
+                    }
+                    mouseAct = rawCa
+                }
+                let deltaY = (step["deltaY"] as? NSNumber)?.int32Value ?? -300
+                let deltaX = (step["deltaX"] as? NSNumber)?.int32Value ?? 0
+                let mods = step["modifiers"] as? [String]
+                _ = try performMouseAction(
+                    action: mouseAct,
+                    x: x,
+                    y: y,
+                    toX: nil,
+                    toY: nil,
+                    deltaX: deltaX,
+                    deltaY: deltaY,
+                    modifiers: mods,
+                    deliveryMode: dMode,
+                    targetPid: dMode == "background" ? targetApp.processIdentifier : nil
+                )
+                var entry: [String: Any] = [
+                    "index": idx,
+                    "action": action,
+                    "ok": true,
+                    "x": safeRoundedInt(x),
+                    "y": safeRoundedInt(y),
+                    "deliveryMode": dMode,
+                ]
+                if action == "click" { entry["clickAction"] = mouseAct }
+                if action == "scroll" { entry["deltaY"] = deltaY; entry["deltaX"] = deltaX }
+                if verifyVisual, let bPath = beforeTmp {
+                    usleep(160_000)
+                    let tmpAfter = NSTemporaryDirectory() + "agy-batch-vdiff-after-\(UUID().uuidString.prefix(8)).jpg"
+                    if let capAfter = try? captureScreenOrWindow(windowId: widForInput, region: nil, outputPath: tmpAfter, format: "jpeg", resampleToLogical: true, includeEncodedData: false, reqKey: reqKey) {
+                        afterTmp = capAfter.savedPath
+                        if let diff = computeVisualDiff(beforePath: bPath, afterPath: capAfter.savedPath) {
+                            entry["visualDiff"] = visualDiffDict(diff)
+                            if dMode == "background" && !diff.changed {
+                                entry["backgroundIgnoredSuspected"] = true
+                            }
+                        }
+                    }
+                }
+                return entry
+
+            case "type_text", "key_combo":
+                let dMode = ((step["deliveryMode"] as? String) ?? "background").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard dMode == "background" || dMode == "hid" else {
+                    throw NSError(domain: "agy.computer-use", code: 41, userInfo: [
+                        NSLocalizedDescriptionKey: "INVALID_PARAM: Step \(idx) \(action) deliveryMode must be 'background' or 'hid'."
+                    ])
+                }
+                if dMode == "hid" {
+                    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    if frontPid != targetApp.processIdentifier {
+                        throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
+                            NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: Step \(idx) \(action) deliveryMode='hid' requires target app (pid=\(targetApp.processIdentifier)) to be frontmost (current frontmost pid=\(frontPid)). Use deliveryMode='background' or focus the window first."
+                        ])
+                    }
+                }
+                let focusedLabel = inspectFocusedKeyboardLabel(app: targetApp)
+                if action == "type_text" {
+                    guard let rawText = (step["text"] as? String) ?? (step["value"] as? String), !rawText.isEmpty else {
+                        throw NSError(domain: "agy.computer-use", code: 49, userInfo: [
+                            NSLocalizedDescriptionKey: "Step \(idx) type_text requires non-empty 'text' (or 'value')."
+                        ])
+                    }
+                    let txt = try interpolateBatchVars(rawText)
+                    let combinedLbl = [focusedLabel, txt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " | ")
+                    try enforceWritePolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName, targetLabel: combinedLbl.isEmpty ? nil : combinedLbl, confirmSensitive: stepConfirm, kind: .keyboard)
+                    try typeUnicodeText(txt, deliveryMode: dMode, targetPid: dMode == "background" ? targetApp.processIdentifier : nil)
+                    return ["index": idx, "action": "type_text", "ok": true, "chars": txt.count, "deliveryMode": dMode]
+                } else {
+                    guard let combo = ((step["keyCombo"] as? String) ?? (step["value"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines), !combo.isEmpty else {
+                        throw NSError(domain: "agy.computer-use", code: 49, userInfo: [
+                            NSLocalizedDescriptionKey: "Step \(idx) key_combo requires non-empty 'keyCombo' (or 'value')."
+                        ])
+                    }
+                    let combinedLbl = [focusedLabel, combo].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " | ")
+                    try enforceWritePolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName, targetLabel: combinedLbl.isEmpty ? nil : combinedLbl, confirmSensitive: stepConfirm, kind: .keyboard)
+                    try sendKeyCombo(combo, deliveryMode: dMode, targetPid: dMode == "background" ? targetApp.processIdentifier : nil)
+                    return ["index": idx, "action": "key_combo", "ok": true, "keyCombo": combo, "deliveryMode": dMode]
+                }
+
+            case "sleep":
+                let rawMs = (step["delayMs"] as? NSNumber)?.intValue ?? (step["timeoutMs"] as? NSNumber)?.intValue ?? 200
+                let sleepMs = max(10, min(5000, rawMs))
+                var remaining = sleepMs
+                while remaining > 0 {
+                    try throwIfCancelled(reqKey)
+                    let chunk = min(50, remaining)
+                    usleep(UInt32(chunk * 1000))
+                    remaining -= chunk
+                }
+                return ["index": idx, "action": "sleep", "ok": true, "delayMs": sleepMs]
+
             default:
                 throw NSError(domain: "agy.computer-use", code: 49, userInfo: [
-                    NSLocalizedDescriptionKey: "Unknown batch action '\(action)'. Allowed: press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, extract, loop_until, wait_for, verify."
+                    NSLocalizedDescriptionKey: "Unknown batch action '\(action)'. Allowed: press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, click, scroll, type_text, key_combo, sleep, extract, loop_until, wait_for, verify."
                 ])
             }
         }
@@ -1166,47 +1394,111 @@ func runAXBatch(args: [String: Any], reqKey: String?) throws -> [String: Any] {
 
     var scanTargets: [Any] = [stepResults]
     if !batchVars.isEmpty { scanTargets.append(batchVars) }
+    var obsImageData: Data? = nil
+    var obsImageMime: String? = nil
     if let obs = args["observe"] as? [String: Any], !requestTracker.isCancelled(reqKey) {
-        let obsQuery = obs["query"] as? String
-        let obsInter = try parseOptionalBool(obs, key: "interactiveOnly", defaultValue: false)
-        let obsNodes = (obs["maxNodes"] as? NSNumber)?.intValue ?? 60
-        let obsDepth = (obs["maxDepth"] as? NSNumber)?.intValue ?? 10
-        let obsSkel = try parseOptionalBool(obs, key: "skeleton", defaultValue: false)
-        let dump = try dumpAXTree(
-            app: targetApp,
-            windowId: effectiveWid,
-            rootRef: nil,
-            skeleton: obsSkel,
-            maxDepth: obsDepth,
-            maxNodes: obsNodes,
-            maxVisited: 800,
-            timeoutMs: 1000,
-            interactiveOnly: obsInter,
-            query: obsQuery,
-            forceSubView: true,
-            reqKey: reqKey
-        )
-        let obsFormat = ((obs["format"] as? String) ?? "json").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var obsOut: [String: Any] = [
-            "snapshotId": dump.snapshotId,
-            "isSubView": dump.isSubView,
-            "format": obsFormat == "compact" ? "compact" : "json",
-            "nodeCount": dump.nodes.count,
-            "truncated": dump.truncated,
-            "elapsedMs": dump.elapsedMs,
-        ]
-        if obsFormat == "compact" {
-            obsOut["tree"] = formatCompactAXTree(dump.nodes)
-        } else {
-            obsOut["nodes"] = dump.nodes
+        let obsIncludeTree = try parseOptionalBool(obs, key: "includeTree", defaultValue: true)
+        let obsIncludeShot = try parseOptionalBool(obs, key: "includeScreenshot", defaultValue: false)
+        let obsGrid = try parseOptionalBool(obs, key: "grid", defaultValue: false)
+        let obsGridStep = (obs["gridStep"] as? NSNumber)?.intValue
+        var obsOut: [String: Any] = [:]
+
+        if obsIncludeTree {
+            let obsQuery = obs["query"] as? String
+            let obsInter = try parseOptionalBool(obs, key: "interactiveOnly", defaultValue: false)
+            let obsNodes = (obs["maxNodes"] as? NSNumber)?.intValue ?? 60
+            let obsDepth = (obs["maxDepth"] as? NSNumber)?.intValue ?? 14
+            let obsSkel = try parseOptionalBool(obs, key: "skeleton", defaultValue: false)
+            let dump = try dumpAXTree(
+                app: targetApp,
+                windowId: effectiveWid,
+                rootRef: nil,
+                skeleton: obsSkel,
+                maxDepth: obsDepth,
+                maxNodes: obsNodes,
+                maxVisited: 2000,
+                timeoutMs: 1200,
+                interactiveOnly: obsInter,
+                query: obsQuery,
+                forceSubView: true,
+                reqKey: reqKey
+            )
+            let obsFormat = ((obs["format"] as? String) ?? "json").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            obsOut["snapshotId"] = dump.snapshotId
+            obsOut["isSubView"] = dump.isSubView
+            obsOut["format"] = obsFormat == "compact" ? "compact" : "json"
+            obsOut["nodeCount"] = dump.nodes.count
+            obsOut["truncated"] = dump.truncated
+            obsOut["elapsedMs"] = dump.elapsedMs
+            if obsFormat == "compact" {
+                obsOut["tree"] = formatCompactAXTree(dump.nodes)
+            } else {
+                obsOut["nodes"] = dump.nodes
+            }
+            scanTargets.append(dump.nodes)
         }
-        out["observation"] = obsOut
-        scanTargets.append(dump.nodes)
+
+        if obsIncludeShot, let shotWid = effectiveWid {
+            try enforceReadPolicy(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName)
+            if let cap = try? captureScreenOrWindow(
+                windowId: shotWid,
+                region: nil,
+                outputPath: nil,
+                format: "jpeg",
+                resampleToLogical: true,
+                includeEncodedData: !obsGrid,
+                reqKey: reqKey
+            ) {
+                var finalPath = cap.savedPath
+                var finalData = cap.encodedData
+                var finalBytes = cap.byteLength
+                var gridMeta: [String: Any]? = nil
+                if obsGrid,
+                   let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: cap.savedPath) as CFURL, nil),
+                   let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    let gr = overlayCoordinateGrid(
+                        on: cg,
+                        logicalW: cap.logicalWidthExact,
+                        logicalH: cap.logicalHeightExact,
+                        labelOffsetX: 0,
+                        labelOffsetY: 0,
+                        requestedStep: obsGridStep
+                    )
+                    if let encoded = try? encodeCGImageData(gr.image, format: "jpeg") {
+                        let destURL = screenshotDir.appendingPathComponent("desktop-batch-grid-\(UUID().uuidString.prefix(8)).jpg")
+                        if (try? encoded.write(to: destURL, options: [.atomic])) != nil {
+                            if cap.savedPath != destURL.path {
+                                try? FileManager.default.removeItem(atPath: cap.savedPath)
+                            }
+                            finalPath = destURL.path
+                            finalData = encoded
+                            finalBytes = encoded.count
+                            gridMeta = ["enabled": true, "stepPoints": gr.stepPoints]
+                        }
+                    }
+                }
+                var shotMeta: [String: Any] = [
+                    "filePath": finalPath,
+                    "byteLength": finalBytes,
+                    "captureBackend": cap.captureBackend,
+                    "imageSizePoints": ["width": cap.logicalWidth, "height": cap.logicalHeight],
+                    "screenOriginOffset": ["x": safeRoundedInt(cap.originX), "y": safeRoundedInt(cap.originY)],
+                    "totalMs": cap.totalMs,
+                ]
+                if let gm = gridMeta { shotMeta["grid"] = gm }
+                obsOut["screenshot"] = shotMeta
+                obsImageData = finalData
+                obsImageMime = cap.mimeType
+            }
+        }
+        if !obsOut.isEmpty {
+            out["observation"] = obsOut
+        }
     }
     out["contentSecurity"] = buildContentSecurity(
         sourceKind: "desktop_ax_batch",
         sourceOrigin: targetApp.bundleIdentifier ?? targetApp.localizedName ?? "unknown",
         payload: scanTargets
     )
-    return out
+    return (out, obsImageData, obsImageMime)
 }

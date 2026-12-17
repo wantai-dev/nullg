@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - MCP Tool Definitions (v1.7.0 — 14 compact native macOS tools)
 
-let serverVersion = "1.0.0"
+let serverVersion = "1.0.1"
 
 struct ToolCallOutput {
     let payload: Any
@@ -121,7 +121,7 @@ let mcpTools: [[String: Any]] = [
             "properties": [
                 "app": ["type": "string", "description": "Optional app name or bundleId (defaults to frontmost)."],
                 "pid": ["type": "integer", "description": "Optional app PID."],
-                "windowId": ["type": "integer", "description": "Optional windowId to scope traversal."],
+                "windowId": ["type": "integer", "description": "Optional windowId to scope traversal (auto-resolves owning app if app/pid omitted)."],
                 "rootRef": ["type": "string", "description": "Optional container ref ('@<sid>:e<N>') to drill into without invalidating parent snapshot."],
                 "skeleton": ["type": "boolean", "description": "Emit pruned structural containers with childCount; drill in via rootRef.", "default": false],
                 "format": ["type": "string", "enum": ["json", "compact"], "description": "Output format: structured 'json' (default) or token-saving indented 'compact' text.", "default": "json"],
@@ -130,9 +130,9 @@ let mcpTools: [[String: Any]] = [
                 "query": ["type": "string", "description": "Optional case-insensitive filter across role/title/description/value."],
                 "titles": ["type": "array", "items": ["type": "string"], "maxItems": 32, "description": "Optional OR-list of localized substrings across role/title/description/value (e.g. ['Multiply','乘','×'])."],
                 "interactiveOnly": ["type": "boolean", "default": false],
-                "maxDepth": ["type": "integer", "default": 7],
+                "maxDepth": ["type": "integer", "default": 12],
                 "maxNodes": ["type": "integer", "default": 150],
-                "maxVisited": ["type": "integer", "default": 1200],
+                "maxVisited": ["type": "integer", "default": 2400],
                 "timeoutMs": ["type": "integer", "default": 1500],
             ],
             "additionalProperties": false,
@@ -161,7 +161,7 @@ let mcpTools: [[String: Any]] = [
     ],
     [
         "name": "desktop_ax_batch",
-        "description": "Execute 1–32 ordered background AX/OCR steps (press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, extract, loop_until, wait_for, verify) on one window in ONE call. Supports {{var}} interpolation, bounded loop_until (<=20), ifExists, retry, verifyVisualChange, and observe.",
+        "description": "Execute 1–32 ordered AX/OCR/input steps (press, open, show_menu, select, set_value, set_selected_text, invoke_menu, ocr_click, click, scroll, type_text, key_combo, sleep, extract, loop_until, wait_for, verify) on one window in ONE call. Supports {{var}} interpolation, bounded loop_until (<=20), ifExists, retry, verifyVisualChange, and observe (AX tree + optional gridded screenshot).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -177,7 +177,7 @@ let mcpTools: [[String: Any]] = [
                     "items": [
                         "type": "object",
                         "properties": [
-                            "action": ["type": "string", "enum": ["press", "open", "show_menu", "select", "set_value", "set_selected_text", "invoke_menu", "ocr_click", "extract", "loop_until", "wait_for", "verify"]],
+                            "action": ["type": "string", "enum": ["press", "open", "show_menu", "select", "set_value", "set_selected_text", "invoke_menu", "ocr_click", "click", "scroll", "type_text", "key_combo", "sleep", "extract", "loop_until", "wait_for", "verify"]],
                             "ref": ["type": "string"],
                             "title": ["type": "string"],
                             "titles": ["type": "array", "items": ["type": "string"], "maxItems": 16, "description": "Cross-locale alias candidates matched in one AX walk (e.g. ['乘', 'Multiply', '×'])."],
@@ -185,18 +185,26 @@ let mcpTools: [[String: Any]] = [
                             "query": ["type": "string", "description": "Text to match for action='ocr_click' via offline Vision Rev 2 OCR."],
                             "role": ["type": "string"],
                             "exact": ["type": "boolean"],
+                            "x": ["type": "number", "description": "Global logical X inside target window for click/scroll."],
+                            "y": ["type": "number", "description": "Global logical Y inside target window for click/scroll."],
+                            "clickAction": ["type": "string", "enum": ["left_click", "double_click", "right_click"]],
+                            "deltaY": ["type": "integer"],
+                            "deltaX": ["type": "integer"],
+                            "modifiers": ["type": "array", "items": ["type": "string"]],
+                            "text": ["type": "string", "description": "Unicode text for type_text (supports {{var}})."],
+                            "keyCombo": ["type": "string", "description": "Key combo for key_combo (e.g. 'cmd+a', 'enter')."],
                             "saveAs": ["type": "string", "description": "Variable name [A-Za-z0-9_]+ for action='extract'."],
                             "field": ["type": "string", "enum": ["value", "title", "description"], "description": "Attribute to extract for action='extract' (default value)."],
                             "until": ["type": "object", "description": "Stop condition {ref?, title?, role?, predicate?, value?} for action='loop_until'."],
                             "steps": ["type": "array", "maxItems": 6, "items": ["type": "object"], "description": "Body steps (1..6) for action='loop_until'."],
                             "maxIterations": ["type": "integer", "description": "Hard iteration cap (1..20) for action='loop_until'."],
-                            "delayMs": ["type": "integer", "description": "Delay ms (50..3000) between loop_until iterations."],
+                            "delayMs": ["type": "integer", "description": "Delay ms for sleep (10..5000) or loop_until (50..3000)."],
                             "requireSatisfied": ["type": "boolean", "description": "Fail loop_until if maxIterations reached (default true)."],
                             "minConfidence": ["type": "number", "description": "Min OCR confidence 0..1 for ocr_click (default 0.5)."],
                             "occurrence": ["type": "integer", "description": "0-based match index for ocr_click when text appears multiple times."],
-                            "deliveryMode": ["type": "string", "enum": ["background", "hid"], "description": "Click delivery for ocr_click (default background)."],
-                            "verifyVisualChange": ["type": "boolean", "description": "Compare 64x64 before/after frames for ocr_click (default false)."],
-                            "value": ["type": "string", "description": "Value for set_value/set_selected_text, option for select, or expected text for verify."],
+                            "deliveryMode": ["type": "string", "enum": ["background", "hid"], "description": "Delivery for ocr_click/click/scroll/type_text/key_combo (default background)."],
+                            "verifyVisualChange": ["type": "boolean", "description": "Compare 64x64 before/after frames for ocr_click/click/scroll (default false)."],
+                            "value": ["type": "string", "description": "Value for set_value/set_selected_text/type_text/key_combo, option for select, or expected text for verify."],
                             "menuPath": ["type": "array", "items": ["type": "string"], "description": "Exact menu path segments for invoke_menu."],
                             "predicate": ["type": "string", "enum": ["exists", "gone", "value_equals", "value_contains", "title_contains", "focused"]],
                             "requireVerify": ["type": "boolean"],
@@ -228,6 +236,10 @@ let mcpTools: [[String: Any]] = [
                         "format": ["type": "string", "enum": ["json", "compact"]],
                         "maxNodes": ["type": "integer"],
                         "maxDepth": ["type": "integer"],
+                        "includeTree": ["type": "boolean", "default": true],
+                        "includeScreenshot": ["type": "boolean", "default": false],
+                        "grid": ["type": "boolean", "default": false],
+                        "gridStep": ["type": "integer"],
                     ],
                     "additionalProperties": false,
                 ],
@@ -253,7 +265,7 @@ let mcpTools: [[String: Any]] = [
     ],
     [
         "name": "desktop_window_control",
-        "description": "Control a top-level macOS window via AX: set_frame (with read-back verification), raise, minimize, restore, or focus.",
+        "description": "Control a top-level macOS window via AX: set_frame (with read-back verification), raise, minimize, restore, or focus (verifies actual frontmost PID and focused window).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -293,7 +305,7 @@ let mcpTools: [[String: Any]] = [
     ],
     [
         "name": "desktop_mouse",
-        "description": "Send Quartz mouse events (move, left_click, double_click, right_click, drag, scroll) in global top-left logical points. Use deliveryMode:'background' with pid/windowId/app to post via CGEventPostToPid without stealing cursor or focus.",
+        "description": "Send Quartz mouse events (move, left_click, double_click, right_click, drag, scroll) in global top-left logical points. Supports multi-pulse pixel scrolling (repeatCount/intervalMs) and configurable drag interpolation (steps/stepDelayMs/holdStartMs/holdEndMs, <=5000ms cap). Use deliveryMode:'background' with pid/windowId/app to post via CGEventPostToPid without stealing cursor or focus.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -304,11 +316,17 @@ let mcpTools: [[String: Any]] = [
                 "toY": ["type": "number"],
                 "deltaY": ["type": "integer", "default": -300],
                 "deltaX": ["type": "integer", "default": 0],
+                "repeatCount": ["type": "integer", "default": 1, "description": "Scroll pulse repeat count (1..30, default 1). Total duration capped at 5000ms."],
+                "intervalMs": ["type": "integer", "default": 25, "description": "Interval between scroll pulses in ms (10..200, default 25)."],
+                "steps": ["type": "integer", "default": 12, "description": "Drag interpolation step count (1..60, default 12). Total duration capped at 5000ms."],
+                "stepDelayMs": ["type": "integer", "default": 12, "description": "Delay per drag step in ms (5..100, default 12)."],
+                "holdStartMs": ["type": "integer", "default": 0, "description": "Hold delay after mouseDown before dragging in ms (0..500, default 0)."],
+                "holdEndMs": ["type": "integer", "default": 0, "description": "Hold delay before mouseUp after dragging in ms (0..500, default 0)."],
                 "modifiers": ["type": "array", "items": ["type": "string"]],
                 "deliveryMode": ["type": "string", "enum": ["hid", "background"], "default": "hid"],
-                "pid": ["type": "integer", "description": "Target PID for deliveryMode='background'."],
+                "pid": ["type": "integer", "description": "Target PID for deliveryMode='background' (or explicit HID target validation)."],
                 "windowId": ["type": "integer", "description": "Target windowId for deliveryMode='background' or verifyVisualChange."],
-                "app": ["type": "string", "description": "Target app for deliveryMode='background'."],
+                "app": ["type": "string", "description": "Target app for deliveryMode='background' (or explicit HID target validation)."],
                 "verifyVisualChange": ["type": "boolean", "default": false, "description": "Compare 64x64 before/after window frames to verify visual response and detect ignored background CGEvents."],
                 "confirmSensitive": ["type": "boolean", "default": false],
             ],

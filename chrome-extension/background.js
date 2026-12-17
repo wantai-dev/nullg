@@ -32,6 +32,8 @@ const debuggerLeases = createDebuggerLeaseManager({
   attach: (target) => chrome.debugger.attach(target, '1.3'),
   detach: (target) => chrome.debugger.detach(target),
 });
+// Per-tab chrome_eval concurrency guard, kept strictly independent from dialog/diagnostics debugger holds.
+const activeEvalByTab = new Map();
 const WORKER_INSTANCE_ID = (
   typeof globalThis.crypto?.randomUUID === 'function'
     ? globalThis.crypto.randomUUID()
@@ -534,13 +536,22 @@ async function readViewportStateIsolated(tabId, timeoutMs = 500) {
     chrome.scripting.executeScript({
       target: { tabId },
       world: 'ISOLATED',
-      func: () => ({
-        dpr: window.devicePixelRatio,
-        scrollX: Math.round(window.scrollX),
-        scrollY: Math.round(window.scrollY),
-        width: Math.round(window.innerWidth),
-        height: Math.round(window.innerHeight),
-      }),
+      func: () => {
+        if (!window.__agyOcrDocToken) {
+          window.__agyOcrDocToken = `od_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+        }
+        return {
+          dpr: window.devicePixelRatio,
+          scrollX: Math.round(window.scrollX),
+          scrollY: Math.round(window.scrollY),
+          width: Math.round(window.innerWidth),
+          height: Math.round(window.innerHeight),
+          url: String(location.href || ''),
+          docId: (window.__agySnapState && window.__agySnapState.docId)
+            ? String(window.__agySnapState.docId)
+            : String(window.__agyOcrDocToken),
+        };
+      },
     }),
     timeoutMs
   );
@@ -554,7 +565,43 @@ async function readViewportStateIsolated(tabId, timeoutMs = 500) {
     scrollY: typeof v.scrollY === 'number' && Number.isFinite(v.scrollY) && v.scrollY >= 0 ? v.scrollY : null,
     width: typeof v.width === 'number' && Number.isFinite(v.width) && v.width > 0 ? v.width : null,
     height: typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : null,
+    url: typeof v.url === 'string' ? v.url : '',
+    docId: typeof v.docId === 'string' ? v.docId : '',
   };
+}
+
+function assertExpectedClickStateOrThrow(expectedState, vpState) {
+  if (!expectedState || typeof expectedState !== 'object') return;
+  if (Number.isFinite(expectedState.deadlineEpochMs) && Date.now() > expectedState.deadlineEpochMs) {
+    throw new Error('OCR_CLICK_DEADLINE_EXCEEDED: unified OCR click deadline expired before dispatch (zero clicks sent).');
+  }
+  if (!vpState || typeof vpState !== 'object') {
+    throw new Error('OCR_TARGET_CHANGED: unable to verify live page viewport/document state before click (zero clicks sent).');
+  }
+  if (expectedState.docId && vpState.docId && expectedState.docId !== vpState.docId) {
+    throw new Error('OCR_TARGET_CHANGED: page document reloaded or navigated between OCR capture and click (zero clicks sent).');
+  }
+  if (expectedState.url && vpState.url && expectedState.url !== vpState.url) {
+    throw new Error('OCR_TARGET_CHANGED: page URL changed between OCR capture and click (zero clicks sent).');
+  }
+  if (expectedState.scrollX !== null && expectedState.scrollX !== undefined && vpState.scrollX !== null
+      && Math.abs(vpState.scrollX - expectedState.scrollX) > 4) {
+    throw new Error(`OCR_TARGET_CHANGED: horizontal scroll drifted from ${expectedState.scrollX} to ${vpState.scrollX} (zero clicks sent).`);
+  }
+  if (expectedState.scrollY !== null && expectedState.scrollY !== undefined && vpState.scrollY !== null
+      && Math.abs(vpState.scrollY - expectedState.scrollY) > 4) {
+    throw new Error(`OCR_TARGET_CHANGED: vertical scroll drifted from ${expectedState.scrollY} to ${vpState.scrollY} (zero clicks sent).`);
+  }
+  if (expectedState.width && vpState.width && Math.abs(vpState.width - expectedState.width) > 4) {
+    throw new Error(`OCR_TARGET_CHANGED: viewport width changed from ${expectedState.width} to ${vpState.width} (zero clicks sent).`);
+  }
+  // Allow Chrome's ~63px debugging infobar height delta, but reject genuine window resizes (> 100px).
+  if (expectedState.height && vpState.height && Math.abs(vpState.height - expectedState.height) > 100) {
+    throw new Error(`OCR_TARGET_CHANGED: viewport height changed from ${expectedState.height} to ${vpState.height} (zero clicks sent).`);
+  }
+  if (expectedState.dpr && vpState.dpr && Math.abs(vpState.dpr - expectedState.dpr) > 0.05) {
+    throw new Error(`OCR_TARGET_CHANGED: page zoom/DPR changed from ${expectedState.dpr} to ${vpState.dpr} (zero clicks sent).`);
+  }
 }
 
 async function readIsolatedDprViaDebugger(target, timeoutMs = 500) {
@@ -615,7 +662,7 @@ function isOtherExtensionDebuggerBlockError(err) {
 function wrapOtherExtensionDebuggerBlockError(err, actionName = 'debugger') {
   const raw = err instanceof Error ? err.message : String(err || '');
   return new Error(
-    `DEBUGGER_BLOCKED_BY_OTHER_EXTENSION: Chrome refused debugger attach during "${actionName}" because another installed Chrome extension (such as Apple iCloud Passwords or 1Password) injected a chrome-extension:// iframe into this tab (${raw}). Workarounds: use DOM-only tools (chrome_snapshot / chrome_interact / chrome_batch), focus the tab for captureVisibleTab screenshots, dismiss the autofill overlay, or open a clean tab with isolated:true, incognito:true.`
+    `DEBUGGER_BLOCKED_BY_OTHER_EXTENSION: Chrome refused debugger attach during "${actionName}" because another installed Chrome extension injected a chrome-extension:// iframe into this tab (${raw}). Workarounds: for DOM reads use chrome_snapshot({ selector, includeText: true, allFrames: true }) or chrome_batch action="extract" (no debugger needed); for UI actions use chrome_interact / chrome_batch; for screenshots focus the tab to use captureVisibleTab; or open a clean tab with isolated:true, incognito:true.`
   );
 }
 
@@ -856,6 +903,7 @@ async function executeCommand(action, params) {
 
     case 'close_tab': {
       const tabId = Number(params.tabId);
+      activeEvalByTab.delete(tabId);
       debuggerLeases.clearTab(tabId);
       await chrome.tabs.remove(tabId);
       return { closedTabId: tabId };
@@ -883,45 +931,136 @@ async function executeCommand(action, params) {
         ? `cs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
         : '';
 
-      const target = hasExplicitFrame
-        ? { tabId, frameIds: [explicitFrameId] }
-        : (allFrames ? { tabId, allFrames: true } : { tabId });
-
       const rawMaxChars = Number(params.maxChars);
       const safeMaxChars = Number.isInteger(rawMaxChars) && rawMaxChars > 0
         ? Math.min(rawMaxChars, 100000)
         : 12000;
+      const rawAllFramesTimeout = Number(params.allFramesTimeoutMs);
+      const allFramesTimeoutMs = Number.isInteger(rawAllFramesTimeout) && rawAllFramesTimeout >= 500 && rawAllFramesTimeout <= 30000
+        ? rawAllFramesTimeout
+        : 12000;
+      const snapshotSeq = Number(params.snapshotSeq) || 0;
+      const hubSessionId = typeof params.hubSessionId === 'string' ? params.hubSessionId : '';
+      const hubSessionEpoch = Number.isFinite(Number(params.hubSessionEpoch)) && Number(params.hubSessionEpoch) > 0
+        ? Number(params.hubSessionEpoch)
+        : 0;
+      const baseSnapArg = {
+        selector: typeof params.selector === 'string' ? params.selector : '',
+        includeText: params.includeText !== false,
+        maxChars: safeMaxChars,
+        snapshotSeq,
+        hubSessionId,
+        hubSessionEpoch,
+      };
 
-      const injections = await chrome.scripting.executeScript({
-        target,
+      if (!allFrames) {
+        const target = hasExplicitFrame ? { tabId, frameIds: [explicitFrameId] } : { tabId };
+        const injections = await chrome.scripting.executeScript({
+          target,
+          func: domSnapshotInjected,
+          args: [{
+            ...baseSnapArg,
+            attemptSeq: 0,
+            forcedSnapshotId: sharedSnapId,
+          }],
+        });
+
+        if (!(explicitFrameId !== null && explicitFrameId > 0)) {
+          const mainRes = injections?.[0]?.result || {};
+          const frameDocs = mainRes.documentId && !mainRes.staleOutOfOrder
+            ? { '0': { documentId: mainRes.documentId } }
+            : undefined;
+          return { tabId, ...(frameDocs ? { frameDocs } : {}), ...mainRes };
+        }
+
+        return aggregateSnapshotFrames(injections, {
+          tabId,
+          sharedSnapId,
+          allFrames: false,
+          hasExplicitFrame,
+          explicitFrameId,
+          maxChars: safeMaxChars,
+          includeText: params.includeText !== false,
+        });
+      }
+
+      // Bounded allFrames execution: if a stalled cross-origin iframe blocks executeScript({ allFrames: true }),
+      // degrade monotonically to main frame (attemptSeq: 1, brand-new snapshotId) so late allFrames results can
+      // never hijack active ISOLATED refs and callers receive explicit partialFrames metadata.
+      const allFramesPromise = chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
         func: domSnapshotInjected,
         args: [{
-          selector: typeof params.selector === 'string' ? params.selector : '',
-          includeText: params.includeText !== false,
-          maxChars: safeMaxChars,
-          snapshotSeq: Number(params.snapshotSeq) || 0,
-          hubSessionId: typeof params.hubSessionId === 'string' ? params.hubSessionId : '',
+          ...baseSnapArg,
+          attemptSeq: 0,
           forcedSnapshotId: sharedSnapId,
         }],
       });
-
-      if (!allFrames && !(explicitFrameId !== null && explicitFrameId > 0)) {
-        const mainRes = injections?.[0]?.result || {};
-        const frameDocs = mainRes.documentId && !mainRes.staleOutOfOrder
-          ? { '0': { documentId: mainRes.documentId } }
-          : undefined;
-        return { tabId, ...(frameDocs ? { frameDocs } : {}), ...mainRes };
+      const racedAll = await raceWithTimeout(allFramesPromise, allFramesTimeoutMs);
+      if (racedAll.status === 'fulfilled') {
+        return aggregateSnapshotFrames(racedAll.value, {
+          tabId,
+          sharedSnapId,
+          allFrames: true,
+          hasExplicitFrame: false,
+          explicitFrameId: null,
+          maxChars: safeMaxChars,
+          includeText: params.includeText !== false,
+        });
       }
+      if (racedAll.status === 'rejected') {
+        throw racedAll.reason;
+      }
+      // Timed out waiting for allFrames: detach rejection handler on abandoned promise so late errors stay silent.
+      allFramesPromise.catch(() => {});
 
-      return aggregateSnapshotFrames(injections, {
-        tabId,
-        sharedSnapId,
-        allFrames,
-        hasExplicitFrame,
-        explicitFrameId,
-        maxChars: safeMaxChars,
-        includeText: params.includeText !== false,
+      const fallbackSnapId = `cs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const fallbackPromise = chrome.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        func: domSnapshotInjected,
+        args: [{
+          ...baseSnapArg,
+          attemptSeq: 1,
+          forcedSnapshotId: fallbackSnapId,
+        }],
       });
+      const racedMain = await raceWithTimeout(fallbackPromise, 8000);
+      if (racedMain.status === 'timeout') {
+        fallbackPromise.catch(() => {});
+        throw new Error(
+          `SNAPSHOT_TIMEOUT: allFrames snapshot timed out after ${allFramesTimeoutMs}ms and main-frame fallback also timed out after 8000ms on tab ${tabId}.`
+        );
+      }
+      if (racedMain.status === 'rejected') {
+        throw racedMain.reason;
+      }
+      const mainRes = racedMain.value?.[0]?.result || {};
+      const frameDocs = mainRes.documentId && !mainRes.staleOutOfOrder
+        ? { '0': { documentId: mainRes.documentId } }
+        : undefined;
+      const framesList = mainRes.documentId && !mainRes.staleOutOfOrder
+        ? [{
+          frameId: 0,
+          documentId: mainRes.documentId,
+          url: mainRes.url || '',
+          title: mainRes.title || '',
+          elementCount: Array.isArray(mainRes.elements) ? mainRes.elements.length : 0,
+          isTopFrame: true,
+        }]
+        : [];
+      return {
+        tabId,
+        ...mainRes,
+        snapshotId: mainRes.snapshotId || fallbackSnapId,
+        allFrames: false,
+        requestedAllFrames: true,
+        effectiveAllFrames: false,
+        partialFrames: true,
+        framesFallbackReason: `allFrames_timeout_${allFramesTimeoutMs}ms`,
+        frameCount: framesList.length,
+        frames: framesList,
+        ...(frameDocs ? { frameDocs } : {}),
+      };
     }
 
     case 'interact': {
@@ -948,6 +1087,7 @@ async function executeCommand(action, params) {
               chrome.debugger.sendCommand(target, 'Page.enable'),
               readViewportStateIsolated(tabId, 500),
             ]);
+            assertExpectedClickStateOrThrow(params.expectedState, vpState);
             let dpr = vpState?.dpr ?? null;
             let cssX = rawX;
             let cssY = rawY;
@@ -1084,6 +1224,7 @@ async function executeCommand(action, params) {
           // Honest DOM synthetic fallback when another extension (e.g. iCloud Passwords / 1Password)
           // injected a chrome-extension:// iframe that causes Chromium to refuse chrome.debugger.attach.
           let vpState = await readViewportStateIsolated(tabId, 500);
+          assertExpectedClickStateOrThrow(params.expectedState, vpState);
           const dpr = vpState?.dpr ?? null;
           let cssX = rawX;
           let cssY = rawY;
@@ -1258,26 +1399,73 @@ async function executeCommand(action, params) {
       }
       const tabId = Number(params.tabId);
       const expression = String(params.expression || '');
-      // Use internal V8 Runtime.evaluate via chrome.debugger so strict page CSP (no unsafe-eval) never blocks evaluation
-      return await withDebugger(tabId, false, async (target) => {
-        const evalRes = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
-          expression,
-          awaitPromise: true,
-          returnByValue: true,
-          userGesture: true,
+      const rawTimeout = params.timeoutMs === undefined ? 20000 : Number(params.timeoutMs);
+      if (!Number.isInteger(rawTimeout) || rawTimeout < 500 || rawTimeout > 120000) {
+        throw new Error(`INVALID_PARAMS: eval timeoutMs must be an integer between 500 and 120000, got ${JSON.stringify(params.timeoutMs)}.`);
+      }
+      const evalTimeoutMs = rawTimeout;
+      const existingEval = activeEvalByTab.get(tabId);
+      if (existingEval) {
+        throw new Error(
+          `EVAL_BUSY: another chrome_eval is already in flight on tab ${tabId} (started ${Date.now() - existingEval.startedAt}ms ago). Wait for it to settle or reload the tab before retrying.`
+        );
+      }
+      const evalToken = Symbol('eval');
+      activeEvalByTab.set(tabId, { token: evalToken, startedAt: Date.now() });
+      let evalDispatched = false;
+      try {
+        // Use internal V8 Runtime.evaluate via chrome.debugger so strict page CSP (no unsafe-eval) never blocks evaluation.
+        // Never force-detach debugger leases or call unconditional Runtime.terminateExecution on timeout so shared dialog/diagnostics holds remain intact.
+        return await withDebugger(tabId, false, async (target) => {
+          evalDispatched = true;
+          const evalPromise = Promise.resolve(chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
+            expression,
+            awaitPromise: true,
+            returnByValue: true,
+            userGesture: true,
+            timeout: evalTimeoutMs,
+          }));
+          const trackedEval = evalPromise.finally(() => {
+            if (activeEvalByTab.get(tabId)?.token === evalToken) {
+              activeEvalByTab.delete(tabId);
+            }
+          });
+          // Ensure abandoned late rejections after watchdog timeout never trigger unhandledRejection.
+          trackedEval.catch(() => {});
+
+          const raced = await raceWithTimeout(trackedEval, evalTimeoutMs + 250);
+          if (raced.status === 'timeout') {
+            throw new Error(
+              `EVAL_TIMEOUT: chrome_eval timed out after ${evalTimeoutMs}ms on tab ${tabId} (executionState="unknown", retrySafe=false). Active debugger leases were preserved; avoid automatically retrying mutating scripts.`
+            );
+          }
+          if (raced.status === 'rejected') {
+            throw raced.reason;
+          }
+          const evalRes = raced.value;
+          if (evalRes?.exceptionDetails) {
+            const detail = evalRes.exceptionDetails.exception?.description
+              || evalRes.exceptionDetails.text
+              || 'Evaluation threw an exception';
+            if (/execution\s+was\s+terminated/i.test(String(detail))) {
+              throw new Error(
+                `EVAL_TIMEOUT: chrome_eval exceeded ${evalTimeoutMs}ms V8 timeout on tab ${tabId} (executionState="unknown", retrySafe=false; detail: ${detail}).`
+              );
+            }
+            throw new Error(detail);
+          }
+          return {
+            tabId,
+            value: evalRes?.result?.value !== undefined ? evalRes.result.value : (evalRes?.result?.description ?? null),
+            type: evalRes?.result?.type || 'undefined',
+          };
         });
-        if (evalRes?.exceptionDetails) {
-          const detail = evalRes.exceptionDetails.exception?.description
-            || evalRes.exceptionDetails.text
-            || 'Evaluation threw an exception';
-          throw new Error(detail);
+      } catch (err) {
+        if (!evalDispatched && activeEvalByTab.get(tabId)?.token === evalToken) {
+          activeEvalByTab.delete(tabId);
         }
-        return {
-          tabId,
-          value: evalRes?.result?.value !== undefined ? evalRes.result.value : (evalRes?.result?.description ?? null),
-          type: evalRes?.result?.type || 'undefined',
-        };
-      });
+        throw err;
+      }
     }
 
     case 'screenshot': {
@@ -1472,7 +1660,8 @@ async function executeCommand(action, params) {
               if (docId && st.docId && st.docId !== docId) {
                 return { error: `STALE_REF: document changed since snapshot "${m[1]}".` };
               }
-              el = st.refs?.get(m[2]) || null;
+              const rawEntry = st.refs?.get(m[2]) || null;
+              el = (rawEntry && typeof rawEntry === 'object' && 'el' in rawEntry) ? rawEntry.el : rawEntry;
               if (!el || !el.isConnected) return { error: `STALE_REF: element for "${refStr}" is no longer connected.` };
             } else {
               const found = findSel(document, selStr);
@@ -1494,6 +1683,9 @@ async function executeCommand(action, params) {
             if (x2 - x1 < 4 || y2 - y1 < 4) {
               return { error: 'ELEMENT_NOT_VISIBLE: target element has zero visible viewport area.' };
             }
+            if (!window.__agyOcrDocToken) {
+              window.__agyOcrDocToken = `od_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+            }
             return {
               rect: { x: x1, y: y1, width: x2 - x1, height: y2 - y1 },
               vp: {
@@ -1502,6 +1694,10 @@ async function executeCommand(action, params) {
                 scrollY: Math.round(window.scrollY),
                 width: vw,
                 height: vh,
+                url: String(location.href || ''),
+                docId: (window.__agySnapState && window.__agySnapState.docId)
+                  ? String(window.__agySnapState.docId)
+                  : String(window.__agyOcrDocToken),
               },
             };
           },
@@ -1642,6 +1838,16 @@ async function executeCommand(action, params) {
         cropped,
         devicePixelRatio: dpr,
         viewport: { width: vw, height: vh },
+        captureState: {
+          url: vpState?.url || tab.url || '',
+          docId: vpState?.docId || '',
+          scrollX: vpState?.scrollX ?? null,
+          scrollY: vpState?.scrollY ?? null,
+          width: vw,
+          height: vh,
+          dpr,
+          capturedAtMs: Date.now(),
+        },
       };
     }
 
@@ -2271,6 +2477,7 @@ chrome.action?.onClicked?.addListener(() => {
 
 chrome.tabs.onCreated.addListener(() => notifyTabsChanged());
 chrome.tabs.onRemoved.addListener((tabId) => {
+  activeEvalByTab.delete(tabId);
   debuggerLeases.clearTab(tabId);
   debuggerState.deleteTab(tabId);
   notifyTabsChanged();
@@ -2292,6 +2499,7 @@ chrome.debugger.onEvent?.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source) => {
   if (source?.tabId !== undefined) {
+    activeEvalByTab.delete(source.tabId);
     debuggerLeases.clearTab(source.tabId);
     debuggerState.clearTab(source.tabId);
   }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NullG — Chrome Bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "NullG local bridge (127.0.0.1) for AI agents to control signed-in Chrome tabs across profiles with zero port 9222 popups.",
   "permissions": [
     "tabs",
