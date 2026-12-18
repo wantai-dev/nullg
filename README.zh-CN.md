@@ -1,5 +1,7 @@
 # NullG（`v1.0.3`）
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wantai-dev-nullg-6bf18e95/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wantai-dev-nullg-6bf18e95)
+
 **面向 Google Antigravity 与标准 MCP Agent 的零抢鼠、fail-closed 后台 Computer Use 套件。**
 
 [English](./README.md) · [隐私政策](./PRIVACY.md) · [安全策略](./SECURITY.md) · [CWS 提审指南](./docs/CWS_REVIEW_GUIDE.md) · [工具面 A/B 测算 JSON](./benchmarks/results/tool_surface.json) · [可复现隐私安全竞速协议](./benchmarks/e2e_race/README.md)

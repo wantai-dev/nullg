@@ -1,5 +1,7 @@
 # NullG (`v1.0.3`)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wantai-dev-nullg-6bf18e95/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wantai-dev-nullg-6bf18e95)
+
 **Zero-hijack, fail-closed background Computer Use for real Chrome & Apple Silicon macOS** — built for **Google Antigravity** and standard MCP agents.
 
 [简体中文](./README.zh-CN.md) · [Privacy Policy](./PRIVACY.md) · [Security Policy](./SECURITY.md) · [CWS Review Guide](./docs/CWS_REVIEW_GUIDE.md) · [Tool-Surface A/B JSON](./benchmarks/results/tool_surface.json) · [Reproducible E2E Race Protocol](./benchmarks/e2e_race/README.md)
