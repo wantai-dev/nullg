@@ -798,7 +798,9 @@ export async function domInteractInjected(params) {
       if (wantHidden ? !matched : matched) {
         return { ok: true, action, state: wantHidden ? 'hidden' : 'present' };
       }
-      await new Promise((r) => setTimeout(r, 150));
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(150, rem)));
     }
     return { error: `Timed out after ${timeoutMs}ms waiting for ${params.selector || params.ref || expectedText} (${wantHidden ? 'hidden' : 'present'})` };
   }
@@ -1616,7 +1618,9 @@ export async function domBatchInjected(batchParams) {
           matched = (document.body?.innerText || '').includes(expectedText);
         }
         if (wantHidden ? !matched : matched) return { ok: true, action, state: wantHidden ? 'hidden' : 'present' };
-        await new Promise((res) => setTimeout(res, 100));
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        await new Promise((res) => setTimeout(res, Math.min(100, rem)));
       }
       if (Date.now() >= batchDeadline) {
         return { error: `BATCH_TIMEOUT: batch exceeded ${maxDurationMs}ms budget while waiting for ${step.selector || step.ref || expectedText}.` };

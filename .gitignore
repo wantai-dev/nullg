@@ -6,3 +6,4 @@ packages/computer-use/bin/
 *.log
 tmp/
 dist/
+.agent/

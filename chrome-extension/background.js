@@ -661,6 +661,9 @@ function isOtherExtensionDebuggerBlockError(err) {
 
 function wrapOtherExtensionDebuggerBlockError(err, actionName = 'debugger') {
   const raw = err instanceof Error ? err.message : String(err || '');
+  if (raw.includes('DEBUGGER_BLOCKED_BY_OTHER_EXTENSION:')) {
+    return err instanceof Error ? err : new Error(raw);
+  }
   return new Error(
     `DEBUGGER_BLOCKED_BY_OTHER_EXTENSION: Chrome refused debugger attach during "${actionName}" because another installed Chrome extension injected a chrome-extension:// iframe into this tab (${raw}). Workarounds: for DOM reads use chrome_snapshot({ selector, includeText: true, allFrames: true }) or chrome_batch action="extract" (no debugger needed); for UI actions use chrome_interact / chrome_batch; for screenshots focus the tab to use captureVisibleTab; or open a clean tab with isolated:true, incognito:true.`
   );

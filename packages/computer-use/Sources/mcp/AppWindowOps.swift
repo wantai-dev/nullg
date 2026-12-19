@@ -350,10 +350,9 @@ func handleWindowControl(args: [String: Any], reqKey: String?) throws -> [String
             singleTarget = try resolveSingleWindow()
         }
         let expectedWid = singleTarget?.windowId ?? wid
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.65
 
         func checkFocusState() -> (appFrontmost: Bool, windowFocused: Bool, frontPid: Int32, frontApp: String, focusedWid: UInt32?) {
-            let front = NSWorkspace.shared.frontmostApplication
+            let front = liveFrontmostApplication()
             let fPid = front?.processIdentifier ?? -1
             let fName = front?.localizedName ?? ""
             let appOk = (fPid == targetApp.processIdentifier) && !targetApp.isTerminated
@@ -373,62 +372,21 @@ func handleWindowControl(args: [String: Any], reqKey: String?) throws -> [String
             return (appOk, winOk, fPid, fName, focusedWid)
         }
 
-        if let target = singleTarget {
+        let actRes = try activateApplicationWithFallback(
+            targetApp,
+            windowElement: singleTarget?.element,
+            windowId: expectedWid,
+            deadlineSec: 0.95,
+            reqKey: reqKey
+        )
+        let fallbackUsed = actRes.fallbackUsed
+        var state = checkFocusState()
+        if hasWindowTarget && state.appFrontmost && !state.windowFocused, let target = singleTarget {
             applyAXMessagingTimeout(target.element)
             _ = AXUIElementPerformAction(target.element, kAXRaiseAction as CFString)
-        }
-        _ = targetApp.activate(options: [.activateAllWindows])
-
-        var state = checkFocusState()
-        let firstPhaseLimit = min(deadline, CFAbsoluteTimeGetCurrent() + 0.16)
-        while !(state.appFrontmost && state.windowFocused) && CFAbsoluteTimeGetCurrent() < firstPhaseLimit {
-            try throwIfCancelled(reqKey)
-            usleep(25_000)
+            let winDeadline = CFAbsoluteTimeGetCurrent() + 0.16
             state = checkFocusState()
-        }
-
-        var fallbackUsed = false
-        if !(state.appFrontmost && state.windowFocused),
-           !targetApp.isTerminated,
-           let bundleURL = targetApp.bundleURL,
-           CFAbsoluteTimeGetCurrent() < deadline {
-            fallbackUsed = true
-            final class FocusOpenGate: @unchecked Sendable {
-                private let lock = NSLock()
-                private var expired = false
-                private var launchedPid: Int32? = nil
-                func expire() { lock.lock(); expired = true; lock.unlock() }
-                func complete(pid: Int32?) -> Bool {
-                    lock.lock(); defer { lock.unlock() }
-                    if expired { return false }
-                    launchedPid = pid
-                    return true
-                }
-                func resultPid() -> Int32? { lock.lock(); defer { lock.unlock() }; return launchedPid }
-            }
-            let gate = FocusOpenGate()
-            let sem = DispatchSemaphore(value: 0)
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            cfg.createsNewApplicationInstance = false
-            cfg.hides = false
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { app, _ in
-                _ = gate.complete(pid: app?.processIdentifier)
-                sem.signal()
-            }
-            let remSec = max(0.05, min(0.35, deadline - CFAbsoluteTimeGetCurrent()))
-            let waitRes = sem.wait(timeout: .now() + remSec)
-            if waitRes == .timedOut || requestTracker.isCancelled(reqKey) {
-                gate.expire()
-                try throwIfCancelled(reqKey)
-            } else if let lp = gate.resultPid(), lp == targetApp.processIdentifier, !targetApp.isTerminated {
-                if let target = singleTarget {
-                    applyAXMessagingTimeout(target.element)
-                    _ = AXUIElementPerformAction(target.element, kAXRaiseAction as CFString)
-                }
-            }
-            state = checkFocusState()
-            while !(state.appFrontmost && state.windowFocused) && CFAbsoluteTimeGetCurrent() < deadline {
+            while !state.windowFocused && CFAbsoluteTimeGetCurrent() < winDeadline {
                 try throwIfCancelled(reqKey)
                 usleep(25_000)
                 state = checkFocusState()
@@ -634,7 +592,7 @@ func handleDesktopApp(args: [String: Any], reqKey: String?) throws -> [String: A
         if activate && launchedPid > 0 {
             let verifyDeadline = CFAbsoluteTimeGetCurrent() + 0.30
             while CFAbsoluteTimeGetCurrent() < verifyDeadline {
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == launchedPid {
+                if liveFrontmostApplication()?.processIdentifier == launchedPid {
                     actuallyFrontmost = true
                     break
                 }

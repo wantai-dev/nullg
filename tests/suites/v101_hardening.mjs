@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { domBatchInjected, domInteractInjected, domSnapshotInjected } from '../../chrome-extension/dom_injected.js';
+import { isWindowFocusBlocked, loadChromePolicy } from '../../packages/chrome-bridge/config.mjs';
 import { readLocalClipboardForPaste } from '../../packages/chrome-bridge/narrow_tools.mjs';
 import { createLocalOcrClient } from '../../packages/chrome-bridge/ocr_client.mjs';
+import { detectToolError } from '../../scripts/daily_telemetry_audit.mjs';
 import { REPO_ROOT, connectMaskedWsClient, inlineExtensionBackgroundSource, spawnMcpClient } from './helpers.mjs';
 
 function makeRealishEl({
@@ -452,6 +454,17 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     assert.match(String(batchUnknownAct.results?.[0]?.error || ''), /Unknown batch action: "nonexistent_op"/);
     assert.ok(!String(batchUnknownAct.results?.[0]?.error || '').includes('requires either "ref" or "selector"'));
 
+    // 2g-iii. v1.0.5: domInteractInjected(wait_for) clamps poll sleep to remaining deadline
+    const waitT0 = Date.now();
+    const waitRes = await iCtx.domInteractInjected({
+      action: 'wait_for',
+      value: '__NEVER_PRESENT_V105__',
+      timeoutMs: 65,
+    });
+    const waitElapsed = Date.now() - waitT0;
+    assert.match(String(waitRes?.error || ''), /Timed out after 65ms waiting for __NEVER_PRESENT_V105__/);
+    assert.ok(waitElapsed < 220, `wait_for sleep must clamp to deadline (elapsed=${waitElapsed}ms)`);
+
     // 2h. v1.0.2: Zero-hijack background paste_clipboard (text, prevented text, image, file input, documentId & iframe guards)
     class MockDataTransfer {
       constructor() {
@@ -598,7 +611,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
         runtime: {
           id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
           getURL: (p) => `chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/${p}`,
-          getManifest: () => ({ version: '1.0.3' }),
+          getManifest: () => ({ version: '1.0.5' }),
           onStartup: { addListener: () => {} },
           onInstalled: { addListener: () => {} },
           onMessage: { addListener: () => {} },
@@ -777,12 +790,60 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     assert.equal(fbEval.value?.sum, 3);
     assert.match(String(fbEval.warning || ''), /chrome\.scripting fallback/);
 
-    // When page CSP also blocks unsafe-eval: surfaces combined DEBUGGER_BLOCKED_BY_OTHER_EXTENSION + CSP message
+    // When page CSP also blocks unsafe-eval: surfaces combined DEBUGGER_BLOCKED_BY_OTHER_EXTENSION + CSP message without double-wrapping
     await assert.rejects(
       () => bgCtx.__exec('eval', { tabId: 88, expression: '__SIMULATE_CSP__', timeoutMs: 2000 }),
-      /DEBUGGER_BLOCKED_BY_OTHER_EXTENSION[\s\S]*blocked by page CSP/
+      (err) => {
+        const msg = String(err?.message || err);
+        assert.match(msg, /DEBUGGER_BLOCKED_BY_OTHER_EXTENSION[\s\S]*blocked by page CSP/);
+        assert.equal(msg.split('DEBUGGER_BLOCKED_BY_OTHER_EXTENSION:').length - 1, 1, `Must not double-wrap error: ${msg}`);
+        return true;
+      }
     );
     bgCtx.chrome.debugger.attach = origAttach;
+
+    // 3f. v1.0.5: daily_telemetry_audit.mjs cleanly separates NullG tool_fault vs page_or_caller noise
+    const faultTimeout = detectToolError(
+      { status: 'ERROR', content: 'Encountered error in step execution: Extension action "interact" timed out after 20000ms on prof-1.' },
+      'chrome_interact'
+    );
+    assert.equal(faultTimeout.code, 'EXTENSION_ACTION_TIMEOUT');
+    assert.equal(faultTimeout.classification, 'tool_fault');
+
+    const faultMismatch = detectToolError(
+      { status: 'ERROR', content: 'Encountered error in step execution: FOREGROUND_MISMATCH: failed to flash-focus target app' },
+      'desktop_mouse'
+    );
+    assert.equal(faultMismatch.code, 'FOREGROUND_MISMATCH');
+    assert.equal(faultMismatch.classification, 'tool_fault');
+
+    const sigWait = detectToolError(
+      { status: 'ERROR', content: 'Encountered error in step execution: Timed out after 15000ms waiting for Demo (present)' },
+      'chrome_interact'
+    );
+    assert.equal(sigWait.code, 'WAIT_FOR_TIMEOUT');
+    assert.equal(sigWait.classification, 'page_or_caller');
+
+    const sigRoot = detectToolError(
+      { status: 'DONE', content: '{"tabId": 1, "elements": [], "error": "Root selector not found: main"}' },
+      'chrome_snapshot'
+    );
+    assert.equal(sigRoot.code, 'ROOT_SELECTOR_NOT_FOUND');
+    assert.equal(sigRoot.classification, 'page_or_caller');
+
+    const sigCspEval = detectToolError(
+      { status: 'ERROR', content: 'Encountered error in step execution: DEBUGGER_BLOCKED_BY_OTHER_EXTENSION: ... (MAIN-world chrome.scripting fallback was also blocked by page CSP: unsafe-eval)' },
+      'chrome_eval'
+    );
+    assert.equal(sigCspEval.code, 'CSP_AND_OTHER_EXT_EVAL_BLOCK');
+    assert.equal(sigCspEval.classification, 'page_or_caller');
+
+    const sigCallerJs = detectToolError(
+      { status: 'ERROR', content: "Encountered error in step execution: TypeError: Cannot read properties of undefined (reading 'includes') at <anonymous>:5:10" },
+      'chrome_eval'
+    );
+    assert.equal(sigCallerJs.code, 'CALLER_EVAL_EXCEPTION');
+    assert.equal(sigCallerJs.classification, 'page_or_caller');
   }
 
   // ===========================================================================
@@ -871,9 +932,11 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
   // 5. Hub E2E: partialFrames diff safety, observe budget exhaustion, storeBuild eval block, zero-late-click ocr_click
   // ===========================================================================
   {
-    const hub = createBridgeHub({ port: 0, secret: { port: 0, token: 'tok-v101-hardening' } });
+    const tokV101 = `tok-v101-hardening-${'0'.repeat(48)}`;
+    const hub = createBridgeHub({ port: 0, secret: { port: 0, token: tokV101 } });
     const startedPort = await hub.start();
     const clickCommandsReceived = [];
+    const focusCommandsReceived = [];
     let snapCallNum = 0;
     const connectMockExt = async (port, token, { browserId, tabs, storeBuild = false, onCommand }) => {
       const ws = await connectMaskedWsClient({
@@ -909,7 +972,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
       });
       return ws;
     };
-    const ext = await connectMockExt(startedPort, 'tok-v101-hardening', {
+    const ext = await connectMockExt(startedPort, tokV101, {
       browserId: 'prof-v101',
       tabs: [{ id: 10, title: 'Test', url: 'https://v101.test/', active: true }],
       onCommand: async (msg) => {
@@ -956,7 +1019,19 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
           if (msg.params?.action === 'click_point') {
             clickCommandsReceived.push(msg.params);
           }
+          if (msg.params?.action === 'wait_for' && msg.params?.value === '__DELAY_5200__') {
+            // Verify Hub gives wait_for >5s headroom (old rawTimeout+5000 would expire at 5300ms for timeoutMs=300)
+            await new Promise((r) => setTimeout(r, 5600));
+            return { ok: true, action: 'wait_for', state: 'present', delayedHeadroomVerified: true };
+          }
           return { ok: true, action: msg.params?.action };
+        }
+        if (msg.action === 'batch') {
+          return { ok: true, maxDurationMs: msg.params?.maxDurationMs, steps: msg.params?.steps?.length || 0 };
+        }
+        if (msg.action === 'activate_tab' || msg.action === 'open_tab') {
+          focusCommandsReceived.push({ action: msg.action, params: msg.params });
+          return { ok: true, tabId: 10, focusedWindow: Boolean(msg.params?.focusWindow) };
         }
         if (msg.action === 'ocr_capture') {
           return {
@@ -973,7 +1048,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
         return { ok: true };
       },
     });
-    const storeExt = await connectMockExt(startedPort, 'tok-v101-hardening', {
+    const storeExt = await connectMockExt(startedPort, tokV101, {
       browserId: 'prof-store-v101',
       storeBuild: true,
       tabs: [{ id: 20, title: 'Store', url: 'https://store.test/', active: true }],
@@ -982,7 +1057,7 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     const rpc = async (method, params, signal = undefined) => {
       const res = await fetch(`http://127.0.0.1:${startedPort}/rpc`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Agy-Bridge-Token': 'tok-v101-hardening' },
+        headers: { 'Content-Type': 'application/json', 'X-Agy-Bridge-Token': tokV101 },
         body: JSON.stringify({ method, params }),
         signal,
       });
@@ -1053,6 +1128,123 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
           if (prevBin === undefined) delete process.env.NULLG_OCR_WORKER_BIN;
           else process.env.NULLG_OCR_WORKER_BIN = prevBin;
         }
+      }
+      // 5e. v1.0.4: persistent policy.json + env precedence + Hub /health.blockWindowFocus + Hub suppression
+      {
+        const prevCfgDir = process.env.AGY_CHROME_BRIDGE_CONFIG_DIR;
+        const prevNullgCfgDir = process.env.NULLG_CHROME_BRIDGE_CONFIG_DIR;
+        const prevBlock = process.env.NULLG_BLOCK_WINDOW_FOCUS;
+        const prevLegacyBlock = process.env.AGY_BLOCK_WINDOW_FOCUS;
+        const polCfgDir = path.join(tempRoot, 'v104-focus-policy-cfg');
+        fs.mkdirSync(polCfgDir, { recursive: true });
+        try {
+          delete process.env.NULLG_CHROME_BRIDGE_CONFIG_DIR;
+          process.env.AGY_CHROME_BRIDGE_CONFIG_DIR = polCfgDir;
+          delete process.env.NULLG_BLOCK_WINDOW_FOCUS;
+          delete process.env.AGY_BLOCK_WINDOW_FOCUS;
+
+          // Default without policy.json: false
+          assert.equal(loadChromePolicy().blockWindowFocus, false);
+          assert.equal(isWindowFocusBlocked(), false);
+          let h = await (await fetch(`http://127.0.0.1:${startedPort}/health`)).json();
+          assert.equal(h.blockWindowFocus, false);
+
+          // Enable via policy.json -> Hub enforces dynamically without restart
+          const polFile = path.join(polCfgDir, 'policy.json');
+          fs.writeFileSync(polFile, JSON.stringify({ blockWindowFocus: true }), { mode: 0o600 });
+          assert.equal(isWindowFocusBlocked(), true);
+          h = await (await fetch(`http://127.0.0.1:${startedPort}/health`)).json();
+          assert.equal(h.blockWindowFocus, true);
+
+          focusCommandsReceived.length = 0;
+          const actSup = await rpc('activate_tab', { browser: 'prof-v101', tabId: 10, focusWindow: true });
+          assert.equal(actSup.ok, true);
+          assert.equal(actSup.result.focusWindowSuppressed, true);
+          assert.equal(focusCommandsReceived.at(-1)?.action, 'activate_tab');
+          assert.equal(focusCommandsReceived.at(-1)?.params?.focusWindow, false, 'Hub policy.json MUST rewrite activate_tab focusWindow:true -> false');
+
+          const openSup = await rpc('open_tab', { browser: 'prof-v101', url: 'https://v101.test/', focusWindow: true });
+          assert.equal(openSup.ok, true);
+          assert.equal(openSup.result.focusWindowSuppressed, true);
+          assert.equal(focusCommandsReceived.at(-1)?.action, 'open_tab');
+          assert.equal(focusCommandsReceived.at(-1)?.params?.focusWindow, false, 'Hub policy.json MUST rewrite open_tab focusWindow:true -> false');
+
+          // Corrupt policy.json MUST fail closed to blockWindowFocus:true
+          fs.writeFileSync(polFile, '{corrupt-json', { mode: 0o600 });
+          assert.equal(loadChromePolicy().blockWindowFocus, true);
+          assert.equal(isWindowFocusBlocked(), true);
+
+          // Explicit env NULLG_BLOCK_WINDOW_FOCUS=0 overrides policy.json
+          process.env.NULLG_BLOCK_WINDOW_FOCUS = '0';
+          assert.equal(isWindowFocusBlocked(), false);
+
+          // 5f. v1.0.4: mcp_server.mjs client-side defense-in-depth when Hub has blockWindowFocus=false
+          fs.writeFileSync(polFile, JSON.stringify({ blockWindowFocus: false }), { mode: 0o600 });
+          fs.writeFileSync(
+            path.join(polCfgDir, 'secret.json'),
+            JSON.stringify({ port: startedPort, token: tokV101, createdAt: new Date().toISOString() }),
+            { mode: 0o600 }
+          );
+          const chromeMcpScript = path.join(REPO_ROOT, 'packages', 'chrome-bridge', 'mcp_server.mjs');
+          const clientMcp = spawnMcpClient(process.execPath, [chromeMcpScript], {
+            AGY_CHROME_BRIDGE_CONFIG_DIR: polCfgDir,
+            AGY_CHROME_BRIDGE_NO_WARMUP: '1',
+            NULLG_BLOCK_WINDOW_FOCUS: '1',
+          });
+          try {
+            await clientMcp.request('initialize', { protocolVersion: '2024-11-05' });
+            focusCommandsReceived.length = 0;
+            const mcpAct = await clientMcp.request('tools/call', {
+              name: 'chrome_activate_tab',
+              arguments: { browser: 'prof-v101', tabId: 10, focusWindow: true },
+            });
+            assert.ok(!mcpAct.isError, `chrome_activate_tab failed: ${mcpAct.content?.[0]?.text}`);
+            const mcpActJson = JSON.parse(mcpAct.content[0].text);
+            assert.equal(mcpActJson.focusWindowSuppressed, true);
+            assert.equal(focusCommandsReceived.at(-1)?.params?.focusWindow, false, 'mcp_server.mjs MUST enforce NULLG_BLOCK_WINDOW_FOCUS=1 even against unblocked Hub');
+
+            const mcpOpen = await clientMcp.request('tools/call', {
+              name: 'chrome_open_tab',
+              arguments: { browser: 'prof-v101', url: 'https://v101.test/', focusWindow: true },
+            });
+            assert.ok(!mcpOpen.isError, `chrome_open_tab failed: ${mcpOpen.content?.[0]?.text}`);
+            const mcpOpenJson = JSON.parse(mcpOpen.content[0].text);
+            assert.equal(mcpOpenJson.focusWindowSuppressed, true);
+            assert.equal(focusCommandsReceived.at(-1)?.params?.focusWindow, false, 'mcp_server.mjs MUST enforce NULLG_BLOCK_WINDOW_FOCUS=1 on chrome_open_tab');
+          } finally {
+            clientMcp.close();
+          }
+        } finally {
+          if (prevCfgDir === undefined) delete process.env.AGY_CHROME_BRIDGE_CONFIG_DIR;
+          else process.env.AGY_CHROME_BRIDGE_CONFIG_DIR = prevCfgDir;
+          if (prevNullgCfgDir === undefined) delete process.env.NULLG_CHROME_BRIDGE_CONFIG_DIR;
+          else process.env.NULLG_CHROME_BRIDGE_CONFIG_DIR = prevNullgCfgDir;
+          if (prevBlock === undefined) delete process.env.NULLG_BLOCK_WINDOW_FOCUS;
+          else process.env.NULLG_BLOCK_WINDOW_FOCUS = prevBlock;
+          if (prevLegacyBlock === undefined) delete process.env.AGY_BLOCK_WINDOW_FOCUS;
+          else process.env.AGY_BLOCK_WINDOW_FOCUS = prevLegacyBlock;
+        }
+      }
+      // 5g. v1.0.5: Hub timeout headroom for batch (requested maxDurationMs preserved + 6s margin) & wait_for (>5s margin)
+      {
+        const batchHeadroom = await rpc('batch', {
+          browser: 'prof-v101',
+          tabId: 10,
+          timeoutMs: 1200,
+          steps: [{ action: 'sleep', ms: 10 }],
+        });
+        assert.equal(batchHeadroom.ok, true);
+        assert.equal(batchHeadroom.result.maxDurationMs, 1200, 'Hub batch maxDurationMs must honor requested timeoutMs without inflating or starving');
+
+        const waitHeadroom = await rpc('interact', {
+          browser: 'prof-v101',
+          tabId: 10,
+          action: 'wait_for',
+          value: '__DELAY_5200__',
+          timeoutMs: 300,
+        });
+        assert.equal(waitHeadroom.ok, true, `Hub wait_for headroom failed: ${waitHeadroom.error}`);
+        assert.equal(waitHeadroom.result.delayedHeadroomVerified, true);
       }
     } finally {
       ext.close();
@@ -1260,5 +1452,5 @@ export async function runV101HardeningSuite({ tempRoot, createBridgeHub, cuBin }
     }
   }
 
-  console.log('  PASS: NullG v1.0.1 + v1.0.2 + v1.0.3 hardening & zero-hijack speedup suite verified.');
+  console.log('  PASS: NullG v1.0.1 + v1.0.2 + v1.0.3 + v1.0.4 + v1.0.5 hardening & zero-hijack speedup suite verified.');
 }

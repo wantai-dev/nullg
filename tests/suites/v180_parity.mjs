@@ -1710,7 +1710,7 @@ export async function runV180ParitySuite({ tempRoot, createBridgeHub, cuBin, ocr
     });
     try {
       const init21 = await v21Mcp.request('initialize', { protocolVersion: '2024-11-05' });
-      assert.equal(init21.serverInfo?.version, '1.0.3');
+      assert.equal(init21.serverInfo?.version, '1.0.5');
       // desktop_ax_tree with titles OR-filter works cleanly
       const finderTitles = await v21Mcp.request('tools/call', {
         name: 'desktop_ax_tree',
@@ -1850,7 +1850,7 @@ export async function runV180ParitySuite({ tempRoot, createBridgeHub, cuBin, ocr
         type: 'hello',
         token: tok,
         browserId: 'prof-v21',
-        extensionVersion: '1.0.3',
+        extensionVersion: '1.0.5',
         workerInstanceId: 'w-v21',
         capabilities: ['v21_observe_ocr_dialog'],
         tabs: [{ id: 501, title: 'V21 Fixture', url: 'http://127.0.0.1:18991/t6-canvas', active: true }],

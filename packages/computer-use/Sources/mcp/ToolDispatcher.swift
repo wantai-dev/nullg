@@ -264,32 +264,11 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
             confirmSensitive: confirmSensitive,
             kind: .click
         )
-        _ = targetApp.activate(options: [.activateAllWindows])
-        var frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        let focusDeadline = CFAbsoluteTimeGetCurrent() + 0.50
-        while frontPid != targetApp.processIdentifier && CFAbsoluteTimeGetCurrent() < focusDeadline {
-            try throwIfCancelled(reqKey)
-            usleep(25_000)
-            frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        }
-        var fallbackUsed = false
-        if frontPid != targetApp.processIdentifier && !locked, let bundleURL = targetApp.bundleURL {
-            fallbackUsed = true
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            let sem = DispatchSemaphore(value: 0)
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + .milliseconds(400))
-            let retryDeadline = CFAbsoluteTimeGetCurrent() + 0.25
-            while frontPid != targetApp.processIdentifier && CFAbsoluteTimeGetCurrent() < retryDeadline {
-                try throwIfCancelled(reqKey)
-                usleep(25_000)
-                frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-            }
-        }
-        let activated = (frontPid == targetApp.processIdentifier)
+        let actRes = locked
+            ? (activated: false, fallbackUsed: false)
+            : try activateApplicationWithFallback(targetApp, windowId: nil, deadlineSec: 0.85, reqKey: reqKey)
+        let fallbackUsed = actRes.fallbackUsed
+        let activated = actRes.activated
         var raisedWindowTitle: String? = nil
         if let wantTitle = args["windowTitle"] as? String, !wantTitle.isEmpty, AXIsProcessTrusted(), !locked {
             let appElem = makeTimedAppElement(pid: targetApp.processIdentifier)
@@ -304,7 +283,7 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
                 }
             }
         }
-        let actualFront = NSWorkspace.shared.frontmostApplication
+        let actualFront = liveFrontmostApplication()
         return [
             "activated": activated,
             "verified": activated,
@@ -1156,7 +1135,7 @@ func handleToolCall(name: String, args: [String: Any], reqKey: String? = nil) th
             windowId: parsedWid,
             appName: keyAppName
         )
-        let policyApp = delivery.app ?? NSWorkspace.shared.frontmostApplication
+        let policyApp = delivery.app ?? liveFrontmostApplication()
         let focusedLabel = inspectFocusedKeyboardLabel(app: policyApp)
         let typedPreview = (args["text"] as? String)
         let combinedLabel = [focusedLabel, typedPreview].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " | ")

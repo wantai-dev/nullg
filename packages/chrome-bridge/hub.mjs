@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import {
   getOwnProfileAlias,
+  isWindowFocusBlocked,
   loadKnownBrowserIds,
   loadOrCreateSecret,
   loadProfileAliases,
@@ -40,7 +41,7 @@ import { createLocalOcrClient } from './ocr_client.mjs';
 import { upgradeToWebSocket } from './ws_server.mjs';
 
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
-const HUB_VERSION = '1.0.3';
+const HUB_VERSION = '1.0.5';
 const HUB_CAPABILITIES = Object.freeze([
   'cancel_batch',
   'reload_extension',
@@ -455,8 +456,8 @@ export function createBridgeHub(options = {}) {
         });
         assertBrowserNotReloading(entry.browserId);
         const { observe: observeOpt, ...rawOpenParams } = params;
-        const blockWindowFocus = readCompatEnv('NULLG_BLOCK_WINDOW_FOCUS', 'AGY_BLOCK_WINDOW_FOCUS') === '1';
-        const openFocusSuppressed = blockWindowFocus && rawOpenParams.focusWindow === true;
+        const blockWindowFocus = isWindowFocusBlocked();
+        const openFocusSuppressed = blockWindowFocus && Boolean(rawOpenParams.focusWindow);
         const extOpenParams = openFocusSuppressed
           ? { ...rawOpenParams, focusWindow: false }
           : rawOpenParams;
@@ -519,8 +520,8 @@ export function createBridgeHub(options = {}) {
           : 35000;
         let activateFocusSuppressed = false;
         if (method === 'activate_tab') {
-          const blockWindowFocus = readCompatEnv('NULLG_BLOCK_WINDOW_FOCUS', 'AGY_BLOCK_WINDOW_FOCUS') === '1';
-          if (blockWindowFocus && params.focusWindow === true) {
+          const blockWindowFocus = isWindowFocusBlocked();
+          if (blockWindowFocus && Boolean(params.focusWindow)) {
             activateFocusSuppressed = true;
             forwardParams = { ...params, focusWindow: false };
           }
@@ -639,6 +640,12 @@ export function createBridgeHub(options = {}) {
           }
         } else if (method === 'interact') {
           const interactAction = String(params.action || '');
+          if (interactAction === 'wait_for') {
+            const waitTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+              ? Math.min(Math.round(rawTimeout), 120_000)
+              : 15000;
+            timeoutMs = Math.min(waitTimeoutMs + 10_000, 130_000);
+          }
           if (interactAction === 'ocr_click') {
             const ocrStartMs = Date.now();
             const rawOcrBudget = Number(params.timeoutMs);
@@ -876,9 +883,13 @@ export function createBridgeHub(options = {}) {
             }
             return step;
           });
-          // Clamp batch timeout/duration to MAX_BATCH_DURATION_MS (120s < 130s CANCEL_TTL_MS) so no cancelled batch can outlive its cancel mark.
-          timeoutMs = Math.min(timeoutMs, MAX_BATCH_DURATION_MS + 2000);
-          const maxDurationMs = Math.min(MAX_BATCH_DURATION_MS, Math.max(500, timeoutMs - 2000));
+          // Clamp batch duration to MAX_BATCH_DURATION_MS (120s) with 6s RPC headroom (< 130s CANCEL_TTL_MS)
+          // so background-tab timer throttling never triggers an opaque Hub timeout before BATCH_TIMEOUT returns.
+          const requestedBudgetMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+            ? Math.round(rawTimeout)
+            : 30000;
+          const maxDurationMs = Math.min(MAX_BATCH_DURATION_MS, Math.max(500, requestedBudgetMs));
+          timeoutMs = Math.min(maxDurationMs + 6000, MAX_BATCH_DURATION_MS + 6000);
           const deadlineEpochMs = Date.now() + maxDurationMs;
           const { observe: _stripBatchObserve, ...cleanBatchParams } = params;
           forwardParams = {
@@ -1229,6 +1240,7 @@ export function createBridgeHub(options = {}) {
           capabilities: HUB_CAPABILITIES,
           connectedBrowsers: browsers.size,
           pid: process.pid,
+          blockWindowFocus: isWindowFocusBlocked(),
         }));
         return;
       }

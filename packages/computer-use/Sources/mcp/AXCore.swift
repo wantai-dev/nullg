@@ -392,7 +392,7 @@ func resolveRunningAppStrict(
         }
         resolved = ownerApp
     } else if allowFrontmostFallback {
-        guard let front = NSWorkspace.shared.frontmostApplication, !front.isTerminated else {
+        guard let front = liveFrontmostApplication(), !front.isTerminated else {
             throw NSError(domain: "agy.computer-use", code: 42, userInfo: [
                 NSLocalizedDescriptionKey: "Target application not found."
             ])
@@ -424,7 +424,136 @@ func resolveRunningApp(appName: String?, pid: Int32?) -> NSRunningApplication? {
     if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
         return try? resolveRunningAppByNameStrict(name)
     }
+    return liveFrontmostApplication()
+}
+
+/// Reads the live frontmost application directly via Accessibility IPC when trusted,
+/// avoiding stale NSWorkspace.shared.frontmostApplication caches in non-RunLoop CLI processes.
+func liveFrontmostApplication() -> NSRunningApplication? {
+    if AXIsProcessTrusted() {
+        let sysWide = AXUIElementCreateSystemWide()
+        applyAXMessagingTimeout(sysWide)
+        var appRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
+           let raw = appRef,
+           CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            let elem = raw as! AXUIElement
+            var pid: pid_t = 0
+            if AXUIElementGetPid(elem, &pid) == .success, pid > 0,
+               let running = NSRunningApplication(processIdentifier: pid),
+               !running.isTerminated {
+                return running
+            }
+        }
+    }
     return NSWorkspace.shared.frontmostApplication
+}
+
+/// Activates a target application across macOS 14+/26 cooperative-activation boundaries:
+/// raises optional target window, asserts AXFrontmost + NSRunningApplication.activate,
+/// and guarantees an unstarved NSWorkspace.openApplication fallback when needed.
+func activateApplicationWithFallback(
+    _ app: NSRunningApplication,
+    windowElement: AXUIElement? = nil,
+    windowId: UInt32? = nil,
+    deadlineSec: Double = 0.90,
+    reqKey: String? = nil
+) throws -> (activated: Bool, fallbackUsed: Bool) {
+    guard !app.isTerminated else { return (false, false) }
+
+    func raiseTargetWindowIfAny() {
+        guard AXIsProcessTrusted() else { return }
+        if let we = windowElement {
+            applyAXMessagingTimeout(we)
+            _ = AXUIElementPerformAction(we, kAXRaiseAction as CFString)
+            return
+        }
+        if let wid = windowId {
+            let appElem = makeTimedAppElement(pid: app.processIdentifier)
+            if let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) {
+                for w in wins {
+                    if axWindowId(of: w) == wid {
+                        applyAXMessagingTimeout(w)
+                        _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    func assertAXFrontmostAndActivate() {
+        if app.isHidden {
+            _ = app.unhide()
+        }
+        if AXIsProcessTrusted() {
+            let appElem = makeTimedAppElement(pid: app.processIdentifier)
+            _ = AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        _ = app.activate(options: [.activateAllWindows])
+    }
+
+    raiseTargetWindowIfAny()
+    assertAXFrontmostAndActivate()
+
+    // Start deadline AFTER initial AX raise so slow AX messaging never starves openApplication fallback.
+    let totalBudget = max(0.30, deadlineSec)
+    let deadline = CFAbsoluteTimeGetCurrent() + totalBudget
+    let phase1Limit = min(deadline, CFAbsoluteTimeGetCurrent() + min(0.20, totalBudget * 0.30))
+    while (liveFrontmostApplication()?.processIdentifier ?? -1) != app.processIdentifier
+            && CFAbsoluteTimeGetCurrent() < phase1Limit {
+        try throwIfCancelled(reqKey)
+        usleep(20_000)
+    }
+    if (liveFrontmostApplication()?.processIdentifier ?? -1) == app.processIdentifier {
+        return (true, false)
+    }
+
+    var fallbackUsed = false
+    if !app.isTerminated, let bundleURL = app.bundleURL {
+        fallbackUsed = true
+        final class OpenAppGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var expired = false
+            private var pid: Int32? = nil
+            func expire() { lock.lock(); expired = true; lock.unlock() }
+            func complete(pid: Int32?) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if expired { return false }
+                self.pid = pid
+                return true
+            }
+            func resultPid() -> Int32? { lock.lock(); defer { lock.unlock() }; return pid }
+        }
+        let gate = OpenAppGate()
+        let sem = DispatchSemaphore(value: 0)
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        cfg.createsNewApplicationInstance = false
+        cfg.hides = false
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { launched, _ in
+            _ = gate.complete(pid: launched?.processIdentifier)
+            sem.signal()
+        }
+        let openWaitSec = max(0.35, min(0.60, deadline - CFAbsoluteTimeGetCurrent()))
+        let waitRes = sem.wait(timeout: .now() + openWaitSec)
+        if waitRes == .timedOut || requestTracker.isCancelled(reqKey) {
+            gate.expire()
+            try throwIfCancelled(reqKey)
+        } else if let lp = gate.resultPid(), lp == app.processIdentifier, !app.isTerminated {
+            assertAXFrontmostAndActivate()
+            raiseTargetWindowIfAny()
+        }
+        let postOpenDeadline = max(deadline, CFAbsoluteTimeGetCurrent() + 0.25)
+        while (liveFrontmostApplication()?.processIdentifier ?? -1) != app.processIdentifier
+                && CFAbsoluteTimeGetCurrent() < postOpenDeadline {
+            try throwIfCancelled(reqKey)
+            usleep(20_000)
+        }
+    }
+
+    let ok = (liveFrontmostApplication()?.processIdentifier ?? -1) == app.processIdentifier
+    return (ok, fallbackUsed)
 }
 
 func resolveRunningAppExactBundleId(_ bundleId: String) throws -> NSRunningApplication? {
@@ -556,7 +685,7 @@ func inspectWriteTargetsAtPoint(x: Double, y: Double) -> [(bundleId: String?, ap
         }
     }
     if out.isEmpty {
-        let front = NSWorkspace.shared.frontmostApplication
+        let front = liveFrontmostApplication()
         out.append((front?.bundleIdentifier, front?.localizedName, joined))
     }
     return out

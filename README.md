@@ -1,4 +1,4 @@
-# NullG (`v1.0.3`)
+# NullG (`v1.0.5`)
 
 **Zero-hijack, fail-closed background Computer Use for real Chrome & Apple Silicon macOS** — built for **Google Antigravity** and standard MCP agents.
 
@@ -153,7 +153,7 @@ Tags distinguish **`[Measured]`** (reproduced on this machine) from **`[Public D
 
 ---
 
-## Module Layout (`v1.0.3`)
+## Module Layout (`v1.0.5`)
 
 - `packages/chrome-bridge/`: `hub.mjs`, `mcp_server.mjs`, `ocr_client.mjs` (persistent Apple Vision `ocr_worker` bridge), `native_host.mjs` (32-bit LE Native Messaging), `narrow_tools.mjs` (upload validation/staging & redaction), `reload_manager.mjs`, `profile_router.mjs`, `snapshot_registry.mjs`, `snapshot_diff.mjs`, `content_security.mjs`, `config.mjs`, `ws_server.mjs`.
 - `packages/computer-use/Sources/`: Swift MCP server (`main.swift` + modular `mcp/*.swift` + `ocr_worker.swift` + `sck_helper.swift` + `ocr_helper.swift`).

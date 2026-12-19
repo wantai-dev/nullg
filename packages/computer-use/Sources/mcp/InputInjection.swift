@@ -60,49 +60,6 @@ struct FlashHidResult {
     let previousAppName: String?
 }
 
-private func activateAppWithMacOS27Fallback(_ app: NSRunningApplication, windowId: UInt32? = nil, deadlineSec: Double = 0.45, reqKey: String? = nil) throws -> Bool {
-    guard !app.isTerminated else { return false }
-    if let wid = windowId, AXIsProcessTrusted() {
-        let appElem = makeTimedAppElement(pid: app.processIdentifier)
-        if let wins: [AXUIElement] = axAttr(appElem, kAXWindowsAttribute as String) {
-            for w in wins {
-                if axWindowId(of: w) == wid {
-                    applyAXMessagingTimeout(w)
-                    _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
-                    break
-                }
-            }
-        }
-    }
-    _ = app.activate(options: [.activateAllWindows])
-    let deadline = CFAbsoluteTimeGetCurrent() + deadlineSec
-    let phase1Limit = min(deadline, CFAbsoluteTimeGetCurrent() + 0.14)
-    while (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) != app.processIdentifier && CFAbsoluteTimeGetCurrent() < phase1Limit {
-        try throwIfCancelled(reqKey)
-        usleep(20_000)
-    }
-    if (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) == app.processIdentifier {
-        return true
-    }
-    if !app.isTerminated, let bundleURL = app.bundleURL, CFAbsoluteTimeGetCurrent() < deadline {
-        let sem = DispatchSemaphore(value: 0)
-        let cfg = NSWorkspace.OpenConfiguration()
-        cfg.activates = true
-        cfg.createsNewApplicationInstance = false
-        cfg.hides = false
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
-            sem.signal()
-        }
-        let rem = max(0.05, min(0.28, deadline - CFAbsoluteTimeGetCurrent()))
-        _ = sem.wait(timeout: .now() + rem)
-        while (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) != app.processIdentifier && CFAbsoluteTimeGetCurrent() < deadline {
-            try throwIfCancelled(reqKey)
-            usleep(20_000)
-        }
-    }
-    return (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) == app.processIdentifier
-}
-
 private func yieldBrieflyForHumanInput(reqKey: String?) throws -> Int {
     syntheticHidLock.lock()
     let sinceSynthetic = CFAbsoluteTimeGetCurrent() - lastSyntheticHidPostTime
@@ -134,7 +91,7 @@ func withFlashHidFocus<T>(
     reqKey: String?,
     body: () throws -> T
 ) throws -> (value: T, meta: FlashHidResult) {
-    let prevFront = NSWorkspace.shared.frontmostApplication
+    let prevFront = liveFrontmostApplication()
     let prevCursor = CGEvent(source: nil)?.location
     var flashFocused = false
     var yieldedMs = 0
@@ -143,12 +100,12 @@ func withFlashHidFocus<T>(
 
     if let target = targetApp, prevFront?.processIdentifier != target.processIdentifier {
         yieldedMs = try yieldBrieflyForHumanInput(reqKey: reqKey)
-        let ok = try activateAppWithMacOS27Fallback(target, windowId: windowId, deadlineSec: 0.45, reqKey: reqKey)
-        if !ok {
+        let res = try activateApplicationWithFallback(target, windowId: windowId, deadlineSec: 0.90, reqKey: reqKey)
+        if !res.activated {
             if restoreFocus, let pf = prevFront, !pf.isTerminated {
-                _ = try? activateAppWithMacOS27Fallback(pf, windowId: nil, deadlineSec: 0.25, reqKey: nil)
+                _ = try? activateApplicationWithFallback(pf, windowId: nil, deadlineSec: 0.45, reqKey: nil)
             }
-            let curFront = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            let curFront = liveFrontmostApplication()?.processIdentifier ?? -1
             throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
                 NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: failed to flash-focus target app '\(target.localizedName ?? "")' (pid=\(target.processIdentifier), frontmost pid=\(curFront))."
             ])
@@ -168,10 +125,10 @@ func withFlashHidFocus<T>(
             }
         }
         if let pf = prevFront, !pf.isTerminated {
-            let curPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            let curPid = liveFrontmostApplication()?.processIdentifier ?? -1
             if curPid != pf.processIdentifier {
-                let ok = (try? activateAppWithMacOS27Fallback(pf, windowId: nil, deadlineSec: 0.30, reqKey: nil)) ?? false
-                focusRestored = ok
+                let res = try? activateApplicationWithFallback(pf, windowId: nil, deadlineSec: 0.50, reqKey: nil)
+                focusRestored = res?.activated ?? false
             }
         }
     }
@@ -307,7 +264,7 @@ func performMouseAction(
                 ])
             }
             if deliveryMode == "hid" {
-                let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                let frontPid = liveFrontmostApplication()?.processIdentifier ?? -1
                 if frontPid != pid {
                     throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
                         NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: frontmost pid changed to \(frontPid) (expected \(pid)) during hid gesture."

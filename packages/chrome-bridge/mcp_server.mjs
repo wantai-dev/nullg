@@ -5,14 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { loadOrCreateSecret, readCompatEnv } from './config.mjs';
+import { isWindowFocusBlocked, loadOrCreateSecret, readCompatEnv } from './config.mjs';
 import { annotateUntrustedPayload, formatUntrustedError } from './content_security.mjs';
 import { buildSnapshotScope, parseOptionalSince } from './snapshot_diff.mjs';
 import { parseOptionalFrameId } from './snapshot_registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_SCRIPT = path.join(__dirname, 'hub.mjs');
-const SERVER_VERSION = '1.0.3';
+const SERVER_VERSION = '1.0.5';
 
 const OBSERVE_OPTION_SCHEMA = {
   oneOf: [
@@ -717,6 +717,13 @@ async function main() {
 
           try {
             let rpcParams = toolArgs;
+            let clientFocusSuppressed = false;
+            if ((toolName === 'chrome_open_tab' || toolName === 'chrome_activate_tab')
+                && toolArgs && typeof toolArgs === 'object' && !Array.isArray(toolArgs)
+                && isWindowFocusBlocked() && Boolean(toolArgs.focusWindow)) {
+              clientFocusSuppressed = true;
+              rpcParams = { ...toolArgs, focusWindow: false };
+            }
             if (toolName === 'chrome_batch' && toolArgs && typeof toolArgs === 'object' && !Array.isArray(toolArgs)) {
               const batchId = `b_${crypto.randomBytes(6).toString('hex')}`;
               let inferredFrameId = toolArgs.frameId;
@@ -789,7 +796,9 @@ async function main() {
                 working = cleanPayload;
                 extraScan = _hubContentSecurityScan;
               }
-              payloadToAnnotate = working;
+              payloadToAnnotate = clientFocusSuppressed
+                ? { ...working, focusWindowSuppressed: true }
+                : working;
               if (toolName === 'chrome_snapshot' && requestedSince !== null) {
                 if (legacyHubMissingDiff) {
                   payloadToAnnotate = {

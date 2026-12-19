@@ -1,4 +1,4 @@
-# NullG（`v1.0.3`）
+# NullG（`v1.0.5`）
 
 **面向 Google Antigravity 与标准 MCP Agent 的零抢鼠、fail-closed 后台 Computer Use 套件。**
 
@@ -150,7 +150,7 @@ flowchart TD
 
 ---
 
-## 模块目录结构（`v1.0.3`）
+## 模块目录结构（`v1.0.5`）
 
 - `packages/chrome-bridge/`：`hub.mjs`、`mcp_server.mjs`、`ocr_client.mjs`（常驻 Apple Vision `ocr_worker` 客户端）、`native_host.mjs`（32-bit LE Native Messaging）、`narrow_tools.mjs`（上传校验/隔离拷贝与脱敏）、`reload_manager.mjs`、`profile_router.mjs`、`snapshot_registry.mjs`、`snapshot_diff.mjs`、`content_security.mjs`、`config.mjs`、`ws_server.mjs`。
 - `packages/computer-use/Sources/`：原生 Swift MCP（`main.swift` + `mcp/*.swift` + `ocr_worker.swift` + `sck_helper.swift` + `ocr_helper.swift`）。

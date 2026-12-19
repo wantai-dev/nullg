@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const PROXY_VERSION = '1.0.3';
+const PROXY_VERSION = '1.0.5';
 const MAX_NODE_TIMER_MS = 2_147_483_647;
 const MAX_TOOLS_LIST_PAGES = 20;
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);

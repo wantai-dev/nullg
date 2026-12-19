@@ -13,7 +13,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const PLUGINS_ROOT = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const LOCAL_NODE_BIN = path.join(os.homedir(), '.local', 'bin', 'node');
 const NODE_BIN = fs.existsSync(LOCAL_NODE_BIN) ? LOCAL_NODE_BIN : process.execPath;
-const TARGET_VERSION = '1.0.3';
+const TARGET_VERSION = '1.0.5';
 const EXPECTED_HUB_SCRIPT = path.join(REPO_ROOT, 'packages', 'chrome-bridge', 'hub.mjs');
 
 function realpathSafe(p) {
@@ -660,9 +660,24 @@ Grant **Antigravity** (and Terminal/iTerm if running CLI tests) access in **Syst
     const logPath = path.join(REPO_ROOT, 'tmp', 'hub.log');
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     const outFd = fs.openSync(logPath, 'a');
+    const hubEnv = { ...process.env };
+    const existingCoreMcpPath = path.join(PLUGINS_ROOT, 'agy-computer-use-core', 'mcp_config.json');
+    if (fs.existsSync(existingCoreMcpPath)) {
+      try {
+        const prevCoreEnv = readPreservedCoreEnv(JSON.parse(fs.readFileSync(existingCoreMcpPath, 'utf8')));
+        for (const k of ['NULLG_BLOCK_WINDOW_FOCUS', 'AGY_BLOCK_WINDOW_FOCUS']) {
+          if (hubEnv[k] === undefined && typeof prevCoreEnv[k] === 'string' && prevCoreEnv[k].trim() !== '') {
+            hubEnv[k] = prevCoreEnv[k];
+          }
+        }
+      } catch {
+        // ignore unreadable core config
+      }
+    }
     const child = spawn(NODE_BIN, [hubScript], {
       detached: true,
       stdio: ['ignore', outFd, outFd],
+      env: hubEnv,
     });
     child.unref();
     fs.closeSync(outFd);
@@ -724,7 +739,7 @@ name: chrome-bridge
 description: Control the user's real signed-in Chrome browser across multiple Chrome profiles via the 12 Chrome tools exposed in agy-computer-use-core (incl. one-step observe, grid/zoom visual snapshots, ocr_click, dialog autoHandle, upload, and redacted console/network diagnostics) without port 9222 popups.
 ---
 
-# NullG Chrome Bridge Workflow (Core 24 Profile, v1.0.3)
+# NullG Chrome Bridge Workflow (Core 24 Profile, v1.0.5)
 
 Default Chrome tools in \`agy-computer-use-core\` (12):
 \`chrome_list_browsers\`, \`chrome_list_tabs\`, \`chrome_open_tab\`, \`chrome_navigate\`, \`chrome_close_tab\`, \`chrome_snapshot\`, \`chrome_interact\`, \`chrome_batch\`, \`chrome_eval\`, \`chrome_upload_files\`, \`chrome_dialog\`, \`chrome_diagnostics\`.
@@ -738,7 +753,7 @@ Default Chrome tools in \`agy-computer-use-core\` (12):
    - Call \`chrome_snapshot\` for ISOLATED-world bound refs (\`@<sid>:e<N>\` or \`allFrames: true\` for \`@<sid>:f<fid>:e<N>\`). Pass \`since: "latest"\` on repeat polls for fail-closed incremental diff.
    - Pack 1–32 same-frame steps into \`chrome_batch\` (uses \`steps\`, supports \`sleep\` with \`ms\`, \`wait_for\`, \`ifExists: true\`, and \`retry: { attempts, delayMs }\`).
    - **Zero-Hijack Clipboard Paste**: Never focus Chrome + send \`desktop_keyboard(cmd+v)\` just to paste text/images; use \`chrome_interact(action: "paste_clipboard")\` directly in the background (or \`chrome_upload_files\` for local files).
-   - **Zero-Hijack Tab Switching**: \`chrome_activate_tab\` & \`chrome_open_tab\` default to \`focusWindow: false\`. **NEVER** pass \`focusWindow: true\` before clicking, filling, snapshotting, or evaluating — NullG runs all browser tools in unfocused Chrome windows. Pass \`focusWindow: true\` ONLY when handing control to the user for manual login/2FA/CAPTCHA (set \`NULLG_BLOCK_WINDOW_FOCUS=1\` to hard-suppress focus pulls globally).
+   - **Zero-Hijack Tab Switching**: \`chrome_activate_tab\` & \`chrome_open_tab\` default to \`focusWindow: false\`. **NEVER** pass \`focusWindow: true\` before clicking, filling, snapshotting, or evaluating — NullG runs all browser tools in unfocused Chrome windows. Pass \`focusWindow: true\` ONLY when handing control to the user for manual login/2FA/CAPTCHA (set \`NULLG_BLOCK_WINDOW_FOCUS=1\` or \`{"blockWindowFocus": true}\` in \`~/.config/agy-chrome-bridge/policy.json\` to hard-suppress focus pulls globally).
    - **Debugger-Blocked \`chrome_eval\` Recovery**: When another Chrome extension injects a \`chrome-extension://\` iframe that blocks \`chrome.debugger.attach\`, local unpacked builds automatically fall back to \`chrome.scripting.executeScript(world: "MAIN")\` on frame 0; if the page CSP also blocks \`unsafe-eval\`, use \`chrome_snapshot({ selector, includeText: true, allFrames: true })\` or \`chrome_batch\` \`extract\`.
 3. **Prefer Narrow Tools Over Raw CDP**:
    - **File uploads (no 10 MB limit)**: use \`chrome_upload_files\` (rejects symlinks, restricts to \`AGY_UPLOAD_ALLOWED_DIRS\`, never echoes full paths).
@@ -754,7 +769,7 @@ name: macos-computer-use
 description: Unified fast macOS GUI & desktop automation routing across 24 native-schema tools in agy-computer-use-core (12 Chrome + 12 native macOS; optional cua-driver via NULLG_PROXY_INCLUDE_CUA=1).
 ---
 
-# Unified macOS Computer Use Routing (Core 24 Profile, v1.0.3)
+# Unified macOS Computer Use Routing (Core 24 Profile, v1.0.5)
 
 Default \`agy-computer-use-core\` allowlist (24 tools, zero default \`cua-driver\` overhead):
 - **Chrome (12)**: \`chrome_list_browsers\`, \`chrome_list_tabs\`, \`chrome_open_tab\`, \`chrome_navigate\`, \`chrome_close_tab\`, \`chrome_snapshot\`, \`chrome_interact\`, \`chrome_batch\`, \`chrome_eval\`, \`chrome_upload_files\`, \`chrome_dialog\`, \`chrome_diagnostics\`

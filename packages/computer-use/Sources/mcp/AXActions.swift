@@ -350,16 +350,6 @@ func runAXBatch(args: [String: Any], reqKey: String?) throws -> Any {
 
 private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> (payload: [String: Any], imageData: Data?, imageMimeType: String?) {
     try throwIfCancelled(reqKey)
-    if isScreenLocked() {
-        throw NSError(domain: "agy.computer-use", code: 29, userInfo: [
-            NSLocalizedDescriptionKey: "macOS screen is currently locked (CGSSessionScreenIsLocked=1)."
-        ])
-    }
-    guard AXIsProcessTrusted() else {
-        throw NSError(domain: "agy.computer-use", code: 30, userInfo: [
-            NSLocalizedDescriptionKey: "Accessibility permission not granted."
-        ])
-    }
     guard let steps = args["steps"] as? [[String: Any]], !steps.isEmpty else {
         throw NSError(domain: "agy.computer-use", code: 49, userInfo: [NSLocalizedDescriptionKey: "steps must be a non-empty array (1..32)."])
     }
@@ -388,6 +378,16 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
         _ = try parseOptionalBool(obs, key: "includeScreenshot", defaultValue: false)
         _ = try parseOptionalBool(obs, key: "grid", defaultValue: false)
         _ = try parseOptionalBoundedInt(obs, key: "waitMs", min: 0, max: 2000, defaultValue: 0)
+    }
+    if isScreenLocked() {
+        throw NSError(domain: "agy.computer-use", code: 29, userInfo: [
+            NSLocalizedDescriptionKey: "macOS screen is currently locked (CGSSessionScreenIsLocked=1)."
+        ])
+    }
+    guard AXIsProcessTrusted() else {
+        throw NSError(domain: "agy.computer-use", code: 30, userInfo: [
+            NSLocalizedDescriptionKey: "Accessibility permission not granted."
+        ])
     }
 
     let targetApp = try resolveRunningAppStrict(
@@ -995,7 +995,7 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     ])
                 }
                 if dMode == "hid" {
-                    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    let frontPid = liveFrontmostApplication()?.processIdentifier ?? -1
                     if frontPid != targetApp.processIdentifier {
                         throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
                             NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: ocr_click deliveryMode='hid' requires target app (pid=\(targetApp.processIdentifier)) to be frontmost (current frontmost pid=\(frontPid)). Use deliveryMode='background' or focus the window first."
@@ -1268,7 +1268,7 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     }
                 }
                 if dMode == "hid" {
-                    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    let frontPid = liveFrontmostApplication()?.processIdentifier ?? -1
                     if frontPid != targetApp.processIdentifier {
                         throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
                             NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: Step \(idx) \(action) deliveryMode='hid' requires target app (pid=\(targetApp.processIdentifier)) to be frontmost (current frontmost pid=\(frontPid)). Use deliveryMode='background' or focus the window first."
@@ -1373,7 +1373,7 @@ private func runAXBatchInternal(args: [String: Any], reqKey: String?) throws -> 
                     ])
                 }
                 if dMode == "hid" {
-                    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    let frontPid = liveFrontmostApplication()?.processIdentifier ?? -1
                     if frontPid != targetApp.processIdentifier {
                         throw NSError(domain: "agy.computer-use", code: 53, userInfo: [
                             NSLocalizedDescriptionKey: "FOREGROUND_MISMATCH: Step \(idx) \(action) deliveryMode='hid' requires target app (pid=\(targetApp.processIdentifier)) to be frontmost (current frontmost pid=\(frontPid)). Use deliveryMode='background' or focus the window first."

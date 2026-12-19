@@ -95,6 +95,7 @@ async function fetchHubHealth(port) {
       version: typeof json?.version === 'string' ? json.version : null,
       connectedBrowsers: Number.isInteger(json?.connectedBrowsers) ? json.connectedBrowsers : null,
       pid: Number.isInteger(json?.pid) ? json.pid : null,
+      blockWindowFocus: typeof json?.blockWindowFocus === 'boolean' ? json.blockWindowFocus : null,
       capabilities: Array.isArray(json?.capabilities) ? json.capabilities : [],
     };
   } catch (err) {
@@ -240,17 +241,40 @@ function parseIsoMs(ts) {
   return Number.isFinite(t) ? t : null;
 }
 
-function detectToolError(outObj) {
-  if (!outObj) return { isErr: false, code: null, snippet: null };
+export const PAGE_OR_CALLER_SIGNAL_CODES = new Set([
+  'ELEMENT_NOT_FOUND',
+  'ROOT_SELECTOR_NOT_FOUND',
+  'OCR_TEXT_NOT_FOUND',
+  'WAIT_FOR_TIMEOUT',
+  'STALE_REF',
+  'TAB_NOT_FOUND',
+  'WINDOW_NOT_FOUND',
+  'SCREEN_LOCKED',
+  'APPROVAL_REQUIRED',
+  'CALLER_EVAL_EXCEPTION',
+  'CSP_AND_OTHER_EXT_EVAL_BLOCK',
+]);
+
+export function detectToolError(outObj, toolName = '') {
+  if (!outObj) return { isErr: false, code: null, snippet: null, classification: null };
   const status = outObj.status;
   const content = String(outObj.content || '');
   const hasExplicitErrPrefix = /Encountered error in step execution:|MCP error|Tool call failed|"isError"\s*:\s*true/i.test(content);
   const codeMatch = content.match(
-    /\b(DEBUGGER_BLOCKED_BY_OTHER_EXTENSION|EVAL_TIMEOUT|EVAL_BUSY|EVAL_DISABLED_IN_STORE_BUILD|RAW_CDP_DISABLED_IN_STORE_BUILD|INVALID_PARAMS|STALE_REF|INVALID_REF|TARGET_MISMATCH|WINDOW_UNKNOWN|BATCH_TIMEOUT|CANCELLED|IFRAME_FOCUS_TARGET_REQUIRED|NO_CONNECTED_BROWSER|OCR_CLICK_DEADLINE_EXCEEDED|TARGET_UNAVAILABLE|TARGET_APP_NOT_RUNNING|APPROVAL_REQUIRED|POLICY_BLOCKED|SCREENSHOT_BUDGET_EXHAUSTED)\b/
+    /\b(FOREGROUND_MISMATCH|DEBUGGER_BLOCKED_BY_OTHER_EXTENSION|EVAL_TIMEOUT|EVAL_BUSY|EVAL_DISABLED_IN_STORE_BUILD|RAW_CDP_DISABLED_IN_STORE_BUILD|INVALID_PARAMS|STALE_REF|INVALID_REF|TARGET_MISMATCH|WINDOW_UNKNOWN|WINDOW_NOT_FOUND|BATCH_TIMEOUT|CANCELLED|IFRAME_FOCUS_TARGET_REQUIRED|NO_CONNECTED_BROWSER|OCR_CLICK_DEADLINE_EXCEEDED|OCR_TEXT_NOT_FOUND|OCR_WORKER_TIMEOUT|TARGET_UNAVAILABLE|TARGET_APP_NOT_RUNNING|APPROVAL_REQUIRED|POLICY_BLOCKED|SCREENSHOT_BUDGET_EXHAUSTED)\b/
   );
   const unknownBatch = content.match(/Unknown batch action:\s*([^\n"'}]{1,60})/);
   const batchStepsErr = content.includes('batch requires a non-empty steps array');
   const elemNotFound = content.includes('Element not found for ');
+  const rootSelectorNotFound = content.includes('Root selector not found:');
+  const waitForTimeout = /Timed out after \d+ms waiting for /.test(content);
+  const extActionTimeout = /Extension action "[^"]+" timed out after \d+ms/.test(content);
+  const tabNotFound = /No tab with id:\s*\d+/i.test(content);
+  const screenLocked = content.includes('CGSSessionScreenIsLocked=1');
+  const callerJsException = toolName === 'chrome_eval'
+    && /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError):[^\n]*(?:at <anonymous>|is not a function|Cannot read properties|is not defined)/i.test(content);
+
+  const classify = (code) => (PAGE_OR_CALLER_SIGNAL_CODES.has(code) ? 'page_or_caller' : 'tool_fault');
 
   const isStatusErr = Boolean(status && status !== 'DONE');
   const isErr = isStatusErr || hasExplicitErrPrefix || Boolean(unknownBatch) || batchStepsErr;
@@ -261,29 +285,56 @@ function detectToolError(outObj) {
     if (errKeyIdx >= 0 && (strippedValueIdx < 0 || errKeyIdx < strippedValueIdx)) {
       const m = content.match(/"error"\s*:\s*"((?:\\.|[^"\\]){1,180})"/);
       if (m) {
+        const snippet = redactTechnicalSnippet(m[1].replace(/\\"/g, '"'));
+        const resolvedCode = codeMatch
+          ? codeMatch[1]
+          : (rootSelectorNotFound
+            ? 'ROOT_SELECTOR_NOT_FOUND'
+            : (unknownBatch ? 'UNKNOWN_BATCH_ACTION' : 'TOOL_ERROR'));
         return {
           isErr: true,
-          code: codeMatch ? codeMatch[1] : (unknownBatch ? 'UNKNOWN_BATCH_ACTION' : 'TOOL_ERROR'),
-          snippet: redactTechnicalSnippet(m[1].replace(/\\"/g, '"')),
+          code: resolvedCode,
+          snippet,
+          classification: classify(resolvedCode),
         };
       }
     }
-    return { isErr: false, code: null, snippet: null };
+    return { isErr: false, code: null, snippet: null, classification: null };
   }
 
-  let code = codeMatch
-    ? codeMatch[1]
-    : (unknownBatch
-      ? 'UNKNOWN_BATCH_ACTION'
-      : (batchStepsErr
-        ? 'INVALID_BATCH_STEPS'
-        : (elemNotFound ? 'ELEMENT_NOT_FOUND' : (isStatusErr ? `STATUS_${status}` : 'TOOL_ERROR'))));
+  let code = null;
+  if (codeMatch) {
+    code = codeMatch[1];
+    if (code === 'DEBUGGER_BLOCKED_BY_OTHER_EXTENSION' && /blocked by page CSP/i.test(content)) {
+      code = 'CSP_AND_OTHER_EXT_EVAL_BLOCK';
+    }
+  } else if (extActionTimeout) {
+    code = 'EXTENSION_ACTION_TIMEOUT';
+  } else if (screenLocked) {
+    code = 'SCREEN_LOCKED';
+  } else if (waitForTimeout) {
+    code = 'WAIT_FOR_TIMEOUT';
+  } else if (rootSelectorNotFound) {
+    code = 'ROOT_SELECTOR_NOT_FOUND';
+  } else if (tabNotFound) {
+    code = 'TAB_NOT_FOUND';
+  } else if (unknownBatch) {
+    code = 'UNKNOWN_BATCH_ACTION';
+  } else if (batchStepsErr) {
+    code = 'INVALID_BATCH_STEPS';
+  } else if (elemNotFound) {
+    code = 'ELEMENT_NOT_FOUND';
+  } else if (callerJsException) {
+    code = 'CALLER_EVAL_EXCEPTION';
+  } else {
+    code = isStatusErr ? `STATUS_${status}` : 'TOOL_ERROR';
+  }
   const body = content
     .split(/\r?\n/)
     .filter((l) => l.trim() && !l.startsWith('Created At:') && !l.startsWith('Completed At:'))
     .slice(0, 2)
     .join(' ');
-  return { isErr: true, code, snippet: redactTechnicalSnippet(body) };
+  return { isErr: true, code, snippet: redactTechnicalSnippet(body), classification: classify(code) };
 }
 
 function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
@@ -296,8 +347,13 @@ function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
     totalCalls: 0,
     errorCalls: 0,
     errorRatePct: 0,
+    toolFaultCalls: 0,
+    toolFaultRatePct: 0,
+    pageOrCallerSignalCalls: 0,
     durationMs: { p50: null, p95: null, max: null, slowCount10s: 0 },
     byTool: {},
+    topToolFaults: [],
+    topPageOrCallerSignals: [],
     topErrors: [],
     focusSignals: { total: 0, byType: {} },
     fallbackSignals: { evalScriptingMainFallback: 0, desktopMouseWithoutObserveFollowedByShot: 0 },
@@ -319,6 +375,8 @@ function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
   let scannedFiles = 0;
   let totalCalls = 0;
   let errorCalls = 0;
+  let toolFaultCalls = 0;
+  let pageOrCallerSignalCalls = 0;
   let slowCount10s = 0;
   let evalFallbackCount = 0;
   let missedObserveCount = 0;
@@ -438,13 +496,16 @@ function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
           bumpFocus(`${tname}:hid_no_restore`);
         }
 
-        const errInfo = detectToolError(outObj);
+        const errInfo = detectToolError(outObj, tname);
         if (errInfo.isErr) {
           errorCalls += 1;
+          if (errInfo.classification === 'page_or_caller') pageOrCallerSignalCalls += 1;
+          else toolFaultCalls += 1;
           const gKey = `${tname}::${errInfo.code}`;
           const prev = errorGroups.get(gKey) || {
             tool: tname,
             code: errInfo.code,
+            classification: errInfo.classification,
             count: 0,
             convs: new Set(),
             lastSeenIso: null,
@@ -467,17 +528,20 @@ function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
   durations.sort((a, b) => a - b);
   const pct = (p) => (durations.length ? durations[Math.min(durations.length - 1, Math.floor(durations.length * p))] : null);
 
-  const topErrors = [...errorGroups.values()]
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 10)
-    .map((e) => ({
-      tool: e.tool,
-      code: e.code,
-      count: e.count,
-      affectedConvs: e.convs.size,
-      lastSeenIso: e.lastSeenIso,
-      sampleSnippet: e.sampleSnippet,
-    }));
+  const formatErr = (e) => ({
+    tool: e.tool,
+    code: e.code,
+    classification: e.classification,
+    count: e.count,
+    affectedConvs: e.convs.size,
+    lastSeenIso: e.lastSeenIso,
+    sampleSnippet: e.sampleSnippet,
+  });
+
+  const sortedAll = [...errorGroups.values()].sort((a, b) => b.count - a.count);
+  const topToolFaults = sortedAll.filter((e) => e.classification !== 'page_or_caller').slice(0, 10).map(formatErr);
+  const topPageOrCallerSignals = sortedAll.filter((e) => e.classification === 'page_or_caller').slice(0, 10).map(formatErr);
+  const topErrors = sortedAll.slice(0, 10).map(formatErr);
 
   const focusTotal = [...focusByType.values()].reduce((s, v) => s + v, 0);
 
@@ -488,6 +552,9 @@ function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
     totalCalls,
     errorCalls,
     errorRatePct: totalCalls > 0 ? Math.round((errorCalls / totalCalls) * 1000) / 10 : 0,
+    toolFaultCalls,
+    toolFaultRatePct: totalCalls > 0 ? Math.round((toolFaultCalls / totalCalls) * 1000) / 10 : 0,
+    pageOrCallerSignalCalls,
     durationMs: {
       p50: pct(0.5),
       p95: pct(0.95),
@@ -495,6 +562,8 @@ function scanTranscripts(windowHours, excludeConvs, sinceMs = null) {
       slowCount10s,
     },
     byTool: Object.fromEntries([...byTool.entries()].sort((a, b) => b[1] - a[1])),
+    topToolFaults,
+    topPageOrCallerSignals,
     topErrors,
     focusSignals: {
       total: focusTotal,
@@ -554,8 +623,8 @@ async function main() {
       detail: `Unexpected NullG/AGY config hits found in Codex/Claude config: ${JSON.stringify(isolation.details)}.`,
     });
   }
-  for (const err of usage.topErrors) {
-    if (err.count >= 2 && err.code !== 'ELEMENT_NOT_FOUND' && err.code !== 'APPROVAL_REQUIRED') {
+  for (const err of usage.topToolFaults) {
+    if (err.count >= 2) {
       actionableReasons.push({
         category: 'code_or_runtime',
         code: `REPEATED_${err.code}`,
@@ -563,11 +632,11 @@ async function main() {
       });
     }
   }
-  if (usage.totalCalls >= 10 && usage.errorRatePct >= 5) {
+  if (usage.totalCalls >= 10 && usage.toolFaultRatePct >= 3) {
     actionableReasons.push({
       category: 'code_or_runtime',
-      code: 'ELEVATED_ERROR_RATE',
-      detail: `Tool error rate reached ${usage.errorRatePct}% (${usage.errorCalls}/${usage.totalCalls}) over the last ${hours}h.`,
+      code: 'ELEVATED_TOOL_FAULT_RATE',
+      detail: `NullG tool fault rate reached ${usage.toolFaultRatePct}% (${usage.toolFaultCalls}/${usage.totalCalls}; total including page/caller signals: ${usage.errorCalls}) in window.`,
     });
   }
   if (usage.focusSignals.total >= 2) {
@@ -596,7 +665,9 @@ async function main() {
   console.log(JSON.stringify(report, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

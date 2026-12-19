@@ -29,7 +29,40 @@ export const CONFIG_DIR = getConfigDir();
 export const SECRET_PATH = path.join(CONFIG_DIR, 'secret.json');
 export const PROFILES_PATH = path.join(CONFIG_DIR, 'profiles.json');
 export const KNOWN_BROWSERS_PATH = path.join(CONFIG_DIR, 'known_browsers.json');
+export const POLICY_PATH = path.join(CONFIG_DIR, 'policy.json');
 export const SCREENSHOT_DIR = path.join(CONFIG_DIR, 'screenshots');
+
+export function loadChromePolicy() {
+  const policyPath = path.join(getConfigDir(), 'policy.json');
+  let st;
+  try {
+    st = fs.lstatSync(policyPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { blockWindowFocus: false };
+    }
+    return { blockWindowFocus: true, corrupt: true };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { blockWindowFocus: true, corrupt: true };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { blockWindowFocus: true, corrupt: true };
+    }
+    return { blockWindowFocus: parsed.blockWindowFocus === true };
+  } catch {
+    return { blockWindowFocus: true, corrupt: true };
+  }
+}
+
+export function isWindowFocusBlocked() {
+  const envVal = readCompatEnv('NULLG_BLOCK_WINDOW_FOCUS', 'AGY_BLOCK_WINDOW_FOCUS').trim().toLowerCase();
+  if (envVal === '1' || envVal === 'true') return true;
+  if (envVal === '0' || envVal === 'false') return false;
+  return loadChromePolicy().blockWindowFocus === true;
+}
 
 export function ensureConfigDir() {
   const dir = getConfigDir();
